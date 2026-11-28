@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createRateLimiter, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
+import { createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
 import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
 import {
   buildPiSpawnSpec,
@@ -128,6 +128,7 @@ export function createPiRunnerServer(config, deps = {}) {
   const spawnSpecBuilder = deps.buildSpawnSpec || buildPiSpawnSpec;
   const piProbeFn = deps.probePiBinary || probePiBinary;
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
+  const adminAuthGuard = createAuthFailureGuard();
 
   fs.mkdirSync(config.sessionsDir, { recursive: true });
   fs.mkdirSync(config.workspacesDir, { recursive: true });
@@ -631,7 +632,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
-          version: '0.7.0',
+          version: '0.7.1',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           piPath: config.piPath,
           piInstalled: piCheck.installed,
@@ -752,9 +753,48 @@ export function createPiRunnerServer(config, deps = {}) {
           config.corsOrigin
         );
       }
-      if (!isAuthorizedAdmin(req, config.adminKey)) {
-        return sendJson(res, 401, { ok: false, error: 'Unauthorized: invalid or missing X-Pi-Admin-Key' }, config.corsOrigin);
+      const adminIp = getClientIp(req);
+      const lockState = adminAuthGuard.checkLocked(adminIp);
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSec));
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            error: `Too many failed admin authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
+            retryAfterSec: lockState.retryAfterSec,
+          },
+          config.corsOrigin
+        );
       }
+      if (!isAuthorizedAdmin(req, config.adminKey)) {
+        const failRes = adminAuthGuard.recordFailure(adminIp);
+        if (failRes.locked) {
+          res.setHeader('Retry-After', String(failRes.retryAfterSec));
+          return sendJson(
+            res,
+            429,
+            {
+              ok: false,
+              error: `Too many failed admin authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
+              retryAfterSec: failRes.retryAfterSec,
+            },
+            config.corsOrigin
+          );
+        }
+        return sendJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: 'Unauthorized: invalid or missing X-Pi-Admin-Key',
+            remainingAttempts: failRes.remainingAttempts,
+          },
+          config.corsOrigin
+        );
+      }
+      adminAuthGuard.recordSuccess(adminIp);
 
       if (method === 'GET' && pathname === '/pi/admin/sessions') {
         const list = Array.from(adminSessions.values()).map((s) => ({

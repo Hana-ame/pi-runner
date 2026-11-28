@@ -676,3 +676,28 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+
+test('v0.7.1: SMS-OTP-style progressive IP lockout on repeated failed admin auth', async () => {
+  const { createAuthFailureGuard } = await import('../src/auth.js');
+  const guard = createAuthFailureGuard({ maxFreeAttempts: 3, lockoutScheduleSec: [60, 300, 900] });
+  const t0 = 1_700_000_000_000;
+
+  assert.equal(guard.recordFailure('1.2.3.4', t0).locked, false);
+  assert.equal(guard.recordFailure('1.2.3.4', t0 + 1000).locked, false);
+  assert.equal(guard.recordFailure('1.2.3.4', t0 + 2000).remainingAttempts, 0);
+
+  const f4 = guard.recordFailure('1.2.3.4', t0 + 3000);
+  assert.equal(f4.locked, true);
+  assert.equal(f4.retryAfterSec, 60);
+  assert.equal(guard.checkLocked('1.2.3.4', t0 + 10_000).locked, true);
+
+  // After 60s expires, 5th failure locks for 300s
+  const f5 = guard.recordFailure('1.2.3.4', t0 + 70_000);
+  assert.equal(f5.locked, true);
+  assert.equal(f5.retryAfterSec, 300);
+
+  // Successful login resets counter
+  guard.recordSuccess('1.2.3.4');
+  assert.equal(guard.checkLocked('1.2.3.4', t0 + 71_000).locked, false);
+});
