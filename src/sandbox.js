@@ -116,6 +116,121 @@ export function probePiBinary(piPath = 'pi') {
  * Strict guest/public tool profile allowlist.
  * Never allows unknown values to fall through to unrestricted Pi tools (`bash`, `write`, `edit`).
  */
+/**
+ * Probes whether the host `agy` (Antigravity CLI) binary is installed and executable.
+ */
+export function probeAgyBinary(agyPath = 'agy') {
+  try {
+    const isJsScript = /\.(?:m?js|cjs)$/i.test(String(agyPath));
+    const res = spawnSync(isJsScript ? process.execPath : agyPath, isJsScript ? [agyPath, '--version'] : ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error && res.error.code === 'ENOENT') {
+      return {
+        installed: false,
+        version: null,
+        path: agyPath,
+        installHint: '宿主机未检测到 agy CLI（Google Antigravity CLI）。如需使用 agy 后端，请在宿主机安装并完成登录。',
+      };
+    }
+    const versionText = String(res.stdout || res.stderr || '').trim().split(/\r?\n/)[0] || null;
+    return {
+      installed: res.status === 0,
+      version: res.status === 0 ? versionText : null,
+      path: agyPath,
+      installHint: res.status === 0 ? '' : '宿主机 agy CLI 执行异常，请检查 AGY_PATH 或重新登录 agy。',
+    };
+  } catch {
+    return {
+      installed: false,
+      version: null,
+      path: agyPath,
+      installHint: '宿主机未检测到 agy CLI（Google Antigravity CLI）。',
+    };
+  }
+}
+
+/**
+ * Builds sanitized child env for `agy` CLI (strips workshop admin secrets, optionally inherits host HOME for OAuth keyring).
+ */
+/**
+ * Generic CLI binary probe supporting both native executables and `.js`/`.mjs` scripts.
+ */
+export function probeCliBinary(name, binPath, installHint = '') {
+  try {
+    const isJsScript = /\.(?:m?js|cjs)$/i.test(String(binPath));
+    const res = spawnSync(
+      isJsScript ? process.execPath : binPath,
+      isJsScript ? [binPath, '--version'] : ['--version'],
+      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    if (res.error && res.error.code === 'ENOENT') {
+      return {
+        installed: false,
+        version: null,
+        path: binPath,
+        installHint: installHint || `宿主机未检测到 ${name} CLI，请确认已安装并配置 PATH。`,
+      };
+    }
+    const versionText = String(res.stdout || res.stderr || '').trim().split(/\r?\n/)[0] || null;
+    return {
+      installed: res.status === 0,
+      version: res.status === 0 ? versionText : null,
+      path: binPath,
+      installHint: res.status === 0 ? '' : `宿主机 ${name} CLI 执行异常，请检查可执行文件路径与登录状态。`,
+    };
+  } catch {
+    return {
+      installed: false,
+      version: null,
+      path: binPath,
+      installHint: installHint || `宿主机未检测到 ${name} CLI。`,
+    };
+  }
+}
+
+/**
+ * Builds sanitized child env for host coding-agent CLIs (`agy`, `codebuddy`, `qoder`, `zcode`, `dsh`).
+ * Strips workshop admin secrets while passing through safe provider auth env vars & host HOME.
+ */
+export function buildHostCliChildEnv(hostEnv, workspaceDir, extraAllowKeys = [], runtimeLlmOverride = null, inheritHostHome = true) {
+  const env = buildSanitizedChildEnv(
+    hostEnv,
+    workspaceDir,
+    [
+      ...extraAllowKeys,
+      'AGY_ADC_AUTH',
+      'GOOGLE_CLOUD_PROJECT',
+      'QODER_PERSONAL_ACCESS_TOKEN',
+      'CODEBUDDY_API_KEY',
+      'ZAI_API_KEY',
+      'ZHIPU_API_KEY',
+      'DEEPSEEK_BASE_URL',
+    ],
+    runtimeLlmOverride
+  );
+  if (inheritHostHome) {
+    if (hostEnv?.HOME) env.HOME = hostEnv.HOME;
+    if (hostEnv?.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = hostEnv.XDG_CONFIG_HOME;
+    if (hostEnv?.XDG_CACHE_HOME) env.XDG_CACHE_HOME = hostEnv.XDG_CACHE_HOME;
+    if (hostEnv?.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = hostEnv.DBUS_SESSION_BUS_ADDRESS;
+  }
+  return env;
+}
+
+export function buildAgyChildEnv(hostEnv, workspaceDir, extraAllowKeys = [], runtimeLlmOverride = null, inheritHostHome = true) {
+  const env = buildSanitizedChildEnv(hostEnv, workspaceDir, [...extraAllowKeys, 'AGY_ADC_AUTH', 'GOOGLE_CLOUD_PROJECT'], runtimeLlmOverride);
+  if (inheritHostHome) {
+    if (hostEnv?.HOME) env.HOME = hostEnv.HOME;
+    if (hostEnv?.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = hostEnv.XDG_CONFIG_HOME;
+    if (hostEnv?.XDG_CACHE_HOME) env.XDG_CACHE_HOME = hostEnv.XDG_CACHE_HOME;
+    if (hostEnv?.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = hostEnv.DBUS_SESSION_BUS_ADDRESS;
+  }
+  return env;
+}
+
 export function resolveGuestToolsArg(toolProfile) {
   const normalized = String(toolProfile || 'readonly').trim().toLowerCase();
   if (normalized === 'none') return '';

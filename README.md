@@ -47,3 +47,28 @@ cp .env.example .env
 npm test     # 运行纯 Node 单元测试与端到端集成测试
 npm start    # 默认监听 http://127.0.0.1:4000
 ```
+
+## 六大 Coding Agent CLI 统一网关（v0.9.0）
+
+`pi-runner` 现已将 6 个主流终端 Coding Agent 统一到同一套 HTTP + SSE 会话网关（零外部 npm 依赖），按底层协议分为 3 个原生桥接模块：
+
+| 后端 (`backend`) | 底层启动协议 | 桥接模块 | 核心特性 |
+| :--- | :--- | :--- | :--- |
+| `pi` | `pi --mode rpc` | `src/rpcBridge.js` | 严格 LF JSONL、Guest/Admin 隔离、完整扩展 UI 审批 |
+| `agy` | `agy --input-format stream-json --output-format stream-json` | `src/streamJsonBridge.js` | 常驻双向流、`--conversation` 续聊、工具与文件改动透传 |
+| `codebuddy` | `codebuddy -p --input-format stream-json --output-format stream-json --include-partial-messages` | `src/streamJsonBridge.js` | 常驻双向流、`--resume` 续聊、`--permission-mode` |
+| `qoder` | `qoder -p --input-format stream-json --output-format stream-json` | `src/streamJsonBridge.js` | 常驻双向流、`--session-id` 续聊、`--permission-mode` / `--yolo` |
+| `zcode` | `zcode app-server --stdio`（可选 `ZCODE_PROTOCOL=acp`） | `src/acpBridge.js` | 原生双向 NDJSON RPC、按次 `modelSelection` 动态切模型 |
+| `dsh` | `dsh --profile acp` | `src/acpBridge.js` | 标准 ACP JSON-RPC 2.0、权限弹窗无缝接入 `ui-response` |
+
+- **查看所有后端状态**：`GET /pi/health` 或 `GET /pi/admin/backends`
+- **统一流式会话**：`POST /pi/admin/sessions/:room/:nodeId/prompt` 传 `"backend": "pi" | "agy" | "codebuddy" | "qoder" | "zcode" | "dsh"`（或设置 `PI_DEFAULT_BACKEND`）
+- **统一同步直出**：`POST /pi/admin/run`（支持 `agy` / `codebuddy` / `qoder`，兼容旧路由 `/pi/admin/agy/run`）
+
+## Agent 网关管理页面（v1.0.0：`/pi/admin-ui`）
+
+打开 `http://<host>:4000/pi/admin-ui`（或 `/pi/backends`）即可进入独立管理台（零内置密钥，使用 `PI_ADMIN_KEY` 登录）：
+
+- **自动探知**：自动扫描宿主机 6 个 Agent（`pi` / `agy` / `codebuddy` / `qoder` / `zcode` / `dsh`）的安装状态、版本号与 CLI 支持的协议能力，可随时点击「重新探知全部 Agent」（`POST /pi/admin/backends/probe`）。
+- **每 Agent 接入协议可选并持久化**：可为每个 Agent 独立切换接入协议（如 `agy` 可在 `stream-json` / `acp` / `oneshot-json` 间切换；`zcode` 可在 `app-server` / `acp` / `oneshot-json` 间切换；`dsh` 可在 `acp` / `headless` 间切换），配置原子持久化到 `<PI_RUNNER_DATA_DIR>/backends.json`（`PUT /pi/admin/backends`），无需重启服务。
+- **在线联调与会话监控**：页面内置快速测试器（任选 Agent + 协议发送测试）与活跃会话列表（`GET /pi/admin/sessions`），一键跳转会话页与独立编辑器。

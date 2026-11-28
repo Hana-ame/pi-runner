@@ -12,13 +12,27 @@ import path from 'node:path';
 import { createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
 import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
 import {
+  buildHostCliChildEnv,
   buildPiSpawnSpec,
   hasWorkspaceMcpConfig,
+  probeAgyBinary,
+  probeCliBinary,
   probePiBinary,
   removeWorkspaceMcpConfig,
   writeWorkspaceMcpConfig,
 } from './sandbox.js';
 import { PiRpcProcess } from './rpcBridge.js';
+import {
+  OneShotCliProcess,
+  STREAM_JSON_BACKENDS,
+  StreamJsonCliProcess,
+  loadSavedStreamSessionId,
+  runStreamJsonOnce,
+  saveStreamSessionId,
+} from './streamJsonBridge.js';
+import { JsonRpcStdioProcess } from './acpBridge.js';
+import { createBackendManager, isValidProtocol } from './backendRegistry.js';
+import { renderAdminDashboardHtml } from './adminUi.js';
 import { renderSingleSessionHtml } from './sessionUi.js';
 import { renderStandaloneEditorHtml } from './editorUi.js';
 import {
@@ -126,7 +140,20 @@ function parseAfterSeq(req, urlObj) {
 export function createPiRunnerServer(config, deps = {}) {
   const fetcher = deps.fetcher || fetch;
   const spawnSpecBuilder = deps.buildSpawnSpec || buildPiSpawnSpec;
-  const piProbeFn = deps.probePiBinary || probePiBinary;
+  const backendManager = createBackendManager(config, {
+    probePiBinary: deps.probePiBinary,
+    probeAgyBinary: deps.probeAgyBinary,
+    probeCliBinary: deps.probeCliBinary,
+  });
+  const SUPPORTED_BACKENDS = new Set(['pi', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh']);
+  function normalizeBackend(raw, fallback = null) {
+    if (!raw) return fallback;
+    const norm = String(raw).trim().toLowerCase();
+    return SUPPORTED_BACKENDS.has(norm) ? norm : fallback;
+  }
+  function getAllBackendStatuses(force = false) {
+    return backendManager.probeAll(force);
+  }
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
   const adminAuthGuard = createAuthFailureGuard();
 
@@ -246,10 +273,29 @@ export function createPiRunnerServer(config, deps = {}) {
 
   function getOrCreateAdminSession(room, nodeId, opts = {}) {
     const key = getSessionKey(room, nodeId);
+    const requestedBackend = normalizeBackend(opts.backend, null);
+    const requestedProtoRaw = typeof opts.protocol === 'string' && opts.protocol.trim() ? opts.protocol.trim().toLowerCase() : '';
     let session = adminSessions.get(key);
     if (session && session.proc && !session.proc.closed) {
-      return { ok: true, session };
+      const sameBackend = !requestedBackend || session.backend === requestedBackend;
+      const sameProto = !requestedProtoRaw || session.protocol === requestedProtoRaw;
+      if (sameBackend && sameProto) {
+        return { ok: true, session };
+      }
+      clearSessionStopTimer(session);
+      void session.proc.shutdown(1000);
+      adminSessions.delete(key);
+      session = null;
     }
+    const backend = requestedBackend || backendManager.getDefaultBackend() || 'pi';
+    const backendCfg = backendManager.getBackendConfig(backend);
+    if (backendCfg && backendCfg.enabled === false) {
+      return { ok: false, status: 403, error: `Backend '${backend}' is currently disabled in Agent Gateway settings` };
+    }
+    const protocol =
+      requestedProtoRaw && isValidProtocol(backend, requestedProtoRaw)
+        ? requestedProtoRaw
+        : backendCfg?.protocol || (backend === 'pi' ? 'pi-rpc' : 'stream-json');
 
     if (adminSessions.size >= config.maxAdminSessions && !session) {
       let lruKey = null;
@@ -281,6 +327,8 @@ export function createPiRunnerServer(config, deps = {}) {
       key,
       room,
       nodeId,
+      backend,
+      protocol,
       sessionDir,
       workspaceDir,
       status: 'idle',
@@ -301,23 +349,7 @@ export function createPiRunnerServer(config, deps = {}) {
       proc: null,
     };
 
-    const spec = spawnSpecBuilder({
-      config,
-      mode: 'admin',
-      workspaceDir,
-      sessionDir,
-      sessionName: `${room}/${nodeId}`,
-      provider: opts.provider || '',
-      model: opts.model || '',
-      toolProfile: opts.toolProfile || 'full',
-      runtimeLlmOverride: opts.runtimeLlmOverride || null,
-      inheritHostHome: opts.inheritHostHome !== false,
-    });
-    state.isolated = spec.isolated;
-
-    const proc = new PiRpcProcess({
-      ...spec,
-      onEvent: (ev) => {
+    const handleSessionEvent = (ev) => {
         state.lastActivityAt = Date.now();
         const delta = extractTextDelta(ev);
         if (delta) state.outputText += delta;
@@ -329,7 +361,7 @@ export function createPiRunnerServer(config, deps = {}) {
         }
         if (ev?.type === 'tool_execution_start' || ev?.type === 'tool_execution_end') {
           const tName = String(ev.toolName || ev.name || '').toLowerCase();
-          if (tName === 'write' || tName === 'edit' || tName === 'str_replace_editor') {
+          if (tName === 'write' || tName === 'edit' || tName === 'str_replace_editor' || tName === 'write_to_file' || tName === 'edit_file' || tName === 'replace_file_content' || tName === 'multi_replace_file_content' || tName === 'create_file') {
             const p = ev.args?.path || ev.input?.path || ev.path || '';
             if (typeof p === 'string' && p.trim()) {
               state.modifiedFiles.add(p.trim());
@@ -347,7 +379,7 @@ export function createPiRunnerServer(config, deps = {}) {
         if (ev?.type === 'extension_ui_request' && ev.id) {
           if (state.stopCondition.autoApproveUi && ev.method === 'confirm') {
             try {
-              proc.sendUiResponse({ id: ev.id, confirmed: true });
+              state.proc?.sendUiResponse({ id: ev.id, confirmed: true });
               pushSessionEvent(state, 'pi_event', {
                 type: 'auto_approved_ui',
                 id: ev.id,
@@ -383,14 +415,108 @@ export function createPiRunnerServer(config, deps = {}) {
             }
           }
         }
-      },
-      onExit: (info) => {
-        clearSessionStopTimer(state);
-        state.status = 'exited';
-        state.pendingUiRequests.clear();
-        pushSessionEvent(state, 'session_exit', info);
-      },
-    });
+    };
+    const handleSessionExit = (info) => {
+      clearSessionStopTimer(state);
+      state.status = 'exited';
+      state.pendingUiRequests.clear();
+      pushSessionEvent(state, 'session_exit', info);
+    };
+
+    let proc;
+    const effectiveBin = backendCfg?.binPath || config[`${backend}Path`] || backend;
+    const effectiveModel = opts.model || backendCfg?.model || '';
+    const effectiveAutoApprove =
+      opts.dangerouslySkipPermissions !== undefined
+        ? Boolean(opts.dangerouslySkipPermissions)
+        : Boolean(opts.stopCondition?.autoApproveUi) || Boolean(backendCfg?.autoApprove);
+
+    if (protocol === 'pi-rpc') {
+      const spec = spawnSpecBuilder({
+        config: { ...config, piPath: effectiveBin },
+        mode: 'admin',
+        workspaceDir,
+        sessionDir,
+        sessionName: `${room}/${nodeId}`,
+        provider: opts.provider || '',
+        model: effectiveModel,
+        toolProfile: opts.toolProfile || 'full',
+        runtimeLlmOverride: opts.runtimeLlmOverride || null,
+        inheritHostHome: opts.inheritHostHome !== false,
+      });
+      state.isolated = spec.isolated;
+      proc = new PiRpcProcess({
+        ...spec,
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
+    } else if (protocol === 'stream-json') {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(sessionDir, { recursive: true });
+      state.isolated = 'direct';
+      proc = new StreamJsonCliProcess({
+        backend,
+        binPath: effectiveBin,
+        cwd: workspaceDir,
+        env: buildHostCliChildEnv(process.env, workspaceDir, config.allowEnvKeys, opts.runtimeLlmOverride || null, opts.inheritHostHome !== false),
+        sessionDir,
+        model: effectiveModel,
+        effort: opts.effort || backendCfg?.effort || '',
+        agent: opts.agent || backendCfg?.agent || '',
+        mode: opts.agyMode || (backend === 'agy' ? backendCfg?.permissionMode : '') || '',
+        permissionMode: opts.permissionMode || backendCfg?.permissionMode || '',
+        dangerouslySkipPermissions: effectiveAutoApprove,
+        sandbox: Boolean(opts.sandbox),
+        printTimeout: opts.printTimeout || config.agyPrintTimeout || '10m',
+        maxTurns: opts.stopCondition?.maxTurns || 0,
+        isolated: 'direct',
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
+    } else if (protocol === 'acp' || protocol === 'app-server') {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(sessionDir, { recursive: true });
+      state.isolated = 'direct';
+      proc = new JsonRpcStdioProcess({
+        backend,
+        protocol,
+        binPath: effectiveBin,
+        cwd: workspaceDir,
+        env: buildHostCliChildEnv(process.env, workspaceDir, config.allowEnvKeys, opts.runtimeLlmOverride || null, opts.inheritHostHome !== false),
+        sessionDir,
+        provider: opts.provider || backendCfg?.provider || '',
+        model: effectiveModel,
+        autoApprove: effectiveAutoApprove,
+        isolated: 'direct',
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
+    } else {
+      // `oneshot-json` or `headless`
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(sessionDir, { recursive: true });
+      state.isolated = 'direct';
+      proc = new OneShotCliProcess({
+        backend,
+        protocol,
+        binPath: effectiveBin,
+        cwd: workspaceDir,
+        env: buildHostCliChildEnv(process.env, workspaceDir, config.allowEnvKeys, opts.runtimeLlmOverride || null, opts.inheritHostHome !== false),
+        sessionDir,
+        model: effectiveModel,
+        effort: opts.effort || backendCfg?.effort || '',
+        agent: opts.agent || backendCfg?.agent || '',
+        mode: opts.agyMode || (backend === 'agy' ? backendCfg?.permissionMode : '') || '',
+        permissionMode: opts.permissionMode || backendCfg?.permissionMode || '',
+        dangerouslySkipPermissions: effectiveAutoApprove,
+        sandbox: Boolean(opts.sandbox),
+        printTimeout: opts.printTimeout || config.agyPrintTimeout || '10m',
+        maxTurns: opts.stopCondition?.maxTurns || 0,
+        isolated: 'direct',
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
+    }
     proc.start();
     state.proc = proc;
     adminSessions.set(key, state);
@@ -625,19 +751,25 @@ export function createPiRunnerServer(config, deps = {}) {
 
     // ── Health endpoint ─────────────────────────────────────────────────
     if (method === 'GET' && (pathname === '/pi/health' || pathname === '/health')) {
-      const piCheck = piProbeFn(config.piPath);
+      const backends = getAllBackendStatuses();
       return sendJson(
         res,
         200,
         {
           ok: true,
           service: 'pi-runner',
-          version: '0.7.1',
+          version: '1.0.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          defaultBackend: backendManager.getDefaultBackend(),
           piPath: config.piPath,
-          piInstalled: piCheck.installed,
-          piVersion: piCheck.version,
-          piInstallHint: piCheck.installHint,
+          piInstalled: backends.pi.installed,
+          piVersion: backends.pi.version,
+          piInstallHint: backends.pi.installHint,
+          agyPath: config.agyPath,
+          agyInstalled: backends.agy.installed,
+          agyVersion: backends.agy.version,
+          agyInstallHint: backends.agy.installHint,
+          backends,
           elyfnInstallPath: config.elyfnInstallPath,
           useHostSessions: config.useHostSessions,
           sandboxMode: config.sandboxMode,
@@ -647,6 +779,19 @@ export function createPiRunnerServer(config, deps = {}) {
         },
         config.corsOrigin
       );
+    }
+
+    // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
+    if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
+      const html = renderAdminDashboardHtml();
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
     }
 
     // ── Standalone Browser File Editor & Git Diff Site (separate path/site) ──
@@ -796,6 +941,187 @@ export function createPiRunnerServer(config, deps = {}) {
       }
       adminAuthGuard.recordSuccess(adminIp);
 
+      // List all 6 unified CLI backends and their host availability
+      if (method === 'GET' && pathname === '/pi/admin/backends') {
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            defaultBackend: backendManager.getDefaultBackend(),
+            backends: getAllBackendStatuses(false),
+          },
+          config.corsOrigin
+        );
+      }
+
+      // Force re-probe all 6 host CLIs & protocol capabilities
+      if (method === 'POST' && pathname === '/pi/admin/backends/probe') {
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            defaultBackend: backendManager.getDefaultBackend(),
+            backends: getAllBackendStatuses(true),
+          },
+          config.corsOrigin
+        );
+      }
+
+      // Persist runtime backend/protocol overrides (`<dataDir>/backends.json`)
+      if (method === 'PUT' && pathname === '/pi/admin/backends') {
+        let body;
+        try {
+          body = await readJsonBody(req, config.maxBodyBytes);
+          const updated = backendManager.updateSettings(body);
+          return sendJson(res, 200, { ok: true, ...updated }, config.corsOrigin);
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid settings' }, config.corsOrigin);
+        }
+      }
+
+      // List active admin sessions for Management Console
+      if (method === 'GET' && pathname === '/pi/admin/sessions') {
+        const list = Array.from(adminSessions.values()).map((s) => ({
+          room: s.room,
+          nodeId: s.nodeId,
+          backend: s.backend,
+          protocol: s.protocol,
+          status: s.status,
+          turnCount: s.turnCount,
+          lastActivityAt: s.lastActivityAt,
+          modifiedFiles: Array.from(s.modifiedFiles),
+        }));
+        return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
+      }
+
+      // Unified synchronous one-shot CLI endpoint (`/pi/admin/run` + legacy alias `/pi/admin/agy/run`)
+      if (method === 'POST' && (pathname === '/pi/admin/run' || pathname === '/pi/admin/agy/run')) {
+        let body;
+        try {
+          body = await readJsonBody(req, config.maxBodyBytes);
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' }, config.corsOrigin);
+        }
+        const rawMsg = String(body.message ?? '').trim();
+        if (!rawMsg) {
+          return sendJson(res, 400, { ok: false, error: 'Missing non-empty `message`' }, config.corsOrigin);
+        }
+        const refPrefix = buildReferenceContext(body.referenceSessions);
+        const message = refPrefix ? `${refPrefix}${rawMsg}` : rawMsg;
+
+        const room = body.room ? sanitizeIdentifier(body.room, true) : '';
+        const nodeId = body.nodeId ? sanitizeIdentifier(body.nodeId, false) : '';
+        const sessionDir = room && nodeId ? getSessionDir(room, nodeId) : '';
+        const workspaceDir = body.workdir
+          ? path.resolve(String(body.workdir))
+          : room && nodeId
+            ? getAdminWorkspaceDir(room, nodeId)
+            : path.join(config.workspacesDir, 'agy-oneshot');
+        fs.mkdirSync(workspaceDir, { recursive: true });
+
+        const targetBackend =
+          pathname === '/pi/admin/agy/run'
+            ? 'agy'
+            : normalizeBackend(body.backend, config.defaultBackend === 'pi' ? 'agy' : config.defaultBackend);
+        if (!STREAM_JSON_BACKENDS.has(targetBackend)) {
+          return sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              error: `One-shot /pi/admin/run supports stream-json CLIs (agy, codebuddy, qoder). For '${targetBackend}', use /pi/admin/sessions/:room/:nodeId/prompt.`,
+            },
+            config.corsOrigin
+          );
+        }
+
+        const binMap = { agy: config.agyPath, codebuddy: config.codebuddyPath, qoder: config.qoderPath };
+        const modelMap = { agy: config.agyModel, codebuddy: config.codebuddyModel, qoder: config.qoderModel };
+        const skipMap = {
+          agy: config.agyDangerouslySkipPermissions,
+          codebuddy: config.codebuddyDangerouslySkipPermissions,
+          qoder: config.qoderYolo,
+        };
+        const permMap = { agy: '', codebuddy: config.codebuddyPermissionMode, qoder: config.qoderPermissionMode };
+
+        const savedConvId = !body.newSession && sessionDir ? loadSavedStreamSessionId(sessionDir, targetBackend) : '';
+        const conversationId =
+          typeof body.conversationId === 'string' && body.conversationId.trim()
+            ? body.conversationId.trim()
+            : savedConvId;
+
+        const runtimeLlmOverride =
+          typeof body.llmApiKey === 'string' && body.llmApiKey.trim()
+            ? {
+                apiKey: body.llmApiKey.trim(),
+                apiKeyEnv: typeof body.llmApiKeyEnv === 'string' ? body.llmApiKeyEnv : 'GEMINI_API_KEY',
+              }
+            : null;
+
+        const result = await runStreamJsonOnce({
+          backend: targetBackend,
+          binPath: binMap[targetBackend],
+          message,
+          cwd: workspaceDir,
+          env: buildHostCliChildEnv(process.env, workspaceDir, config.allowEnvKeys, runtimeLlmOverride, true),
+          conversationId,
+          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : modelMap[targetBackend],
+          effort: typeof body.effort === 'string' && body.effort.trim() ? body.effort.trim() : config.agyEffort,
+          agent:
+            typeof body.agent === 'string' && body.agent.trim()
+              ? body.agent.trim()
+              : targetBackend === 'agy'
+                ? config.agyAgent
+                : targetBackend === 'codebuddy'
+                  ? config.codebuddyAgent
+                  : '',
+          mode: typeof body.mode === 'string' && body.mode.trim() ? body.mode.trim() : config.agyMode,
+          permissionMode:
+            typeof body.permissionMode === 'string' && body.permissionMode.trim()
+              ? body.permissionMode.trim()
+              : permMap[targetBackend],
+          dangerouslySkipPermissions:
+            body.dangerouslySkipPermissions !== undefined
+              ? Boolean(body.dangerouslySkipPermissions)
+              : Boolean(skipMap[targetBackend]),
+          sandbox: Boolean(body.sandbox),
+          printTimeout:
+            typeof body.printTimeout === 'string' && body.printTimeout.trim()
+              ? body.printTimeout.trim()
+              : config.agyPrintTimeout,
+          maxTurns: Number(body.maxTurns) > 0 ? Math.floor(Number(body.maxTurns)) : 0,
+        });
+
+        if (sessionDir && result.conversationId) {
+          saveStreamSessionId(sessionDir, result.conversationId, targetBackend, {
+            model: body.model || modelMap[targetBackend] || undefined,
+            agent: body.agent || undefined,
+          });
+        }
+
+        return sendJson(
+          res,
+          result.ok ? 200 : 502,
+          {
+            ok: result.ok,
+            backend: targetBackend,
+            conversationId: result.conversationId || null,
+            status: result.status,
+            response: result.response,
+            error: result.error || null,
+            stderr: result.stderr || undefined,
+            durationSeconds: result.durationSeconds,
+            numTurns: result.numTurns,
+            usage: result.usage,
+            structuredOutput: result.structuredOutput,
+            workdir: workspaceDir,
+          },
+          config.corsOrigin
+        );
+      }
+
       if (method === 'GET' && pathname === '/pi/admin/sessions') {
         const list = Array.from(adminSessions.values()).map((s) => ({
           room: s.room,
@@ -938,6 +1264,9 @@ export function createPiRunnerServer(config, deps = {}) {
               active: true,
               room,
               nodeId,
+              backend: session.backend,
+              protocol: session.protocol,
+              outputText: session.outputText,
               workspaceDir: session.workspaceDir,
               status: session.status,
               isolated: session.isolated,
@@ -1037,8 +1366,18 @@ export function createPiRunnerServer(config, deps = {}) {
               : null;
 
           const resSession = getOrCreateAdminSession(room, nodeId, {
+            backend: typeof body.backend === 'string' ? body.backend : '',
+            protocol: typeof body.protocol === 'string' ? body.protocol : '',
             provider: typeof body.provider === 'string' ? body.provider : '',
             model: typeof body.model === 'string' ? body.model : '',
+            effort: typeof body.effort === 'string' ? body.effort : '',
+            agent: typeof body.agent === 'string' ? body.agent : '',
+            agyMode: typeof body.agyMode === 'string' ? body.agyMode : '',
+            permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : '',
+            zcodeProtocol: typeof body.zcodeProtocol === 'string' ? body.zcodeProtocol : '',
+            dangerouslySkipPermissions: body.dangerouslySkipPermissions,
+            sandbox: body.sandbox,
+            printTimeout: typeof body.printTimeout === 'string' ? body.printTimeout : '',
             workdir: typeof body.workdir === 'string' ? body.workdir : '',
             toolProfile: typeof body.toolProfile === 'string' ? body.toolProfile : 'full',
             stopCondition,
@@ -1077,6 +1416,8 @@ export function createPiRunnerServer(config, deps = {}) {
                 ok: true,
                 room,
                 nodeId,
+                backend: session.backend,
+                protocol: session.protocol,
                 status: session.status,
                 stopCondition: session.stopCondition,
                 atlasMcpInjected: hasWorkspaceMcpConfig(session.workspaceDir),
@@ -1147,9 +1488,9 @@ export function createPiRunnerServer(config, deps = {}) {
           }
           const results = {};
           try {
-            if (typeof body.provider === 'string' && typeof body.modelId === 'string' && body.provider.trim() && body.modelId.trim()) {
+            if (typeof body.modelId === 'string' && body.modelId.trim() && (resSession.session.backend !== 'pi' || (typeof body.provider === 'string' && body.provider.trim()))) {
               results.model = await resSession.session.proc.sendCommand(
-                { type: 'set_model', provider: body.provider.trim(), modelId: body.modelId.trim() },
+                { type: 'set_model', provider: typeof body.provider === 'string' ? body.provider.trim() : '', modelId: body.modelId.trim() },
                 15_000
               );
             }

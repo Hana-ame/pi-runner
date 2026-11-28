@@ -701,3 +701,545 @@ test('v0.7.1: SMS-OTP-style progressive IP lockout on repeated failed admin auth
   guard.recordSuccess('1.2.3.4');
   assert.equal(guard.checkLocked('1.2.3.4', t0 + 71_000).locked, false);
 });
+
+
+test('v0.8.1: agy persistent stream-json driver (matching pi --mode rpc) + sync /pi/admin/agy/run', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-agy-'));
+  const mockAgyPath = path.join(tmpDir, 'mock-agy.mjs');
+  fs.writeFileSync(
+    mockAgyPath,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('agy 1.5.7-mock');
+  process.exit(0);
+}
+const getFlag = (f) => {
+  const i = args.indexOf(f);
+  return i >= 0 ? args[i + 1] : '';
+};
+const convIn = getFlag('--conversation');
+const model = getFlag('--model');
+const effort = getFlag('--effort');
+const isStream = getFlag('--input-format') === 'stream-json' && getFlag('--output-format') === 'stream-json';
+
+if (!isStream) {
+  const prompt = getFlag('-p');
+  const convOut = convIn || 'conv-agy-oneshot';
+  console.log(JSON.stringify({
+    conversation_id: convOut,
+    status: 'SUCCESS',
+    response: 'AGY_SYNC:' + prompt + (convIn ? '|resumed=' + convIn : '|fresh'),
+    duration_seconds: 0.1,
+    num_turns: convIn ? 2 : 1,
+    usage: { input_tokens: 50, output_tokens: 10, total_tokens: 60 },
+  }));
+  process.exit(0);
+}
+
+// Persistent bidirectional stream-json mode (matches Antigravity CLI docs)
+const convId = convIn || 'conv-agy-stream-001';
+let turns = 0;
+console.log(JSON.stringify({
+  event: 'init',
+  conversation_id: convId,
+  init: { cwd: process.cwd(), tools: ['run_command', 'write_to_file'], permission_mode: 'auto', model: model || 'default' },
+}));
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.event !== 'user') return;
+  turns += 1;
+  const content = typeof msg.message?.content === 'string' ? msg.message.content : '';
+
+  // Stream tool execution (write_to_file) so server tracks modifiedFiles
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: turns * 10 + 1,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'write_to_file',
+      tool_info: { name: 'write_to_file', parameters: { TargetFile: 'src/demo.ts' } },
+    },
+  }));
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: turns * 10 + 1,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'write_to_file',
+      duration_seconds: 0.02,
+      tool_info: { name: 'write_to_file', parameters: { TargetFile: 'src/demo.ts' }, output: 'ok' },
+    },
+  }));
+
+  // Stream incremental text_delta chunks
+  const p1 = 'STREAM_T' + turns + ':';
+  const p2 = content + (model ? '|m=' + model : '') + (effort ? '|e=' + effort : '');
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: { conversation_id: convId, step_index: turns * 10 + 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: p1 },
+  }));
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: { conversation_id: convId, step_index: turns * 10 + 2, state: 'DONE', step_type: 'agent_response', text_delta: p2 },
+  }));
+
+  // Emit terminal result for this turn
+  console.log(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: p1 + p2,
+      duration_seconds: 0.05,
+      num_turns: turns,
+      usage: { input_tokens: 100 * turns, output_tokens: 20 * turns, total_tokens: 120 * turns },
+    },
+  }));
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const cfg = loadConfig({
+    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'v081-admin-key',
+    PI_SANDBOX_MODE: 'direct',
+    AGY_PATH: mockAgyPath,
+    PI_DEFAULT_BACKEND: 'pi',
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v081-admin-key' };
+
+  try {
+    // 1) Health check
+    const health = await fetch(`${base}/pi/health`).then((r) => r.json());
+    assert.equal(health.ok, true);
+    assert.equal(health.version, '1.0.0');
+    assert.equal(health.agyInstalled, true);
+
+    // 2) Persistent stream-json session: turn 1 + turn 2 on same child process
+    const p1 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'agy', message: 'first turn', model: 'gemini-3.8-flash-medium', effort: 'high' }),
+    }).then((r) => r.json());
+    assert.equal(p1.ok, true);
+    assert.equal(p1.backend, 'agy');
+    assert.equal(p1.response?.data?.protocol, 'stream-json');
+
+    await new Promise((r) => setTimeout(r, 250));
+    const st1 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/state`, {
+      headers: { 'X-Pi-Admin-Key': 'v081-admin-key' },
+    }).then((r) => r.json());
+    assert.equal(st1.backend, 'agy');
+    assert.equal(st1.status, 'idle');
+    assert.equal(st1.turnCount, 1);
+    assert.equal(st1.state?.protocol, 'stream-json');
+    assert.equal(st1.state?.conversationId, 'conv-agy-stream-001');
+    assert.ok(st1.modifiedFiles.includes('src/demo.ts'), 'write_to_file should populate modifiedFiles');
+
+    // Turn 2 on same persistent stream-json process
+    const p2 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'agy', message: 'second turn' }),
+    }).then((r) => r.json());
+    assert.equal(p2.ok, true);
+    await new Promise((r) => setTimeout(r, 250));
+    const st2 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/state`, {
+      headers: { 'X-Pi-Admin-Key': 'v081-admin-key' },
+    }).then((r) => r.json());
+    assert.equal(st2.status, 'idle');
+    assert.equal(st2.state?.conversationId, 'conv-agy-stream-001');
+
+    // Switch model seamlessly preserves conversationId
+    const mRes = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/model`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ modelId: 'gemini-4-neon-high', thinkingLevel: 'xhigh' }),
+    }).then((r) => r.json());
+    assert.equal(mRes.ok, true);
+    assert.equal(mRes.results?.model?.data?.model, 'gemini-4-neon-high');
+    assert.equal(mRes.results?.model?.data?.conversationId, 'conv-agy-stream-001');
+
+    // 3) Sync one-shot /pi/admin/agy/run still works cleanly
+    const run1 = await fetch(`${base}/pi/admin/agy/run`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ room: 'demo', nodeId: 'agy-sync', message: 'ping' }),
+    }).then((r) => r.json());
+    assert.equal(run1.ok, true);
+    assert.equal(run1.conversationId, 'conv-agy-oneshot');
+    assert.match(run1.response, /AGY_SYNC:ping\|fresh/);
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v0.9.0: unified 6-backend gateway (codebuddy, qoder, dsh ACP + permission UI, zcode app-server)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v090-'));
+
+  // Mock 1: CodeBuddy / Qoder Claude-style stream-json CLI
+  const mockClaudeStyle = (name) => {
+    const p = path.join(tmpDir, `mock-${name}.mjs`);
+    fs.writeFileSync(
+      p,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('${name} 2.0.0-mock'); process.exit(0); }
+const getFlag = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : ''; };
+const isStream = getFlag('--input-format') === 'stream-json' && getFlag('--output-format') === 'stream-json';
+const sid = getFlag('--resume') || getFlag('--session-id') || '${name}-sess-001';
+if (!isStream) {
+  const prompt = getFlag('-p');
+  console.log(JSON.stringify({ session_id: sid, result: '${name.toUpperCase()}_SYNC:' + prompt, is_error: false, duration_ms: 42, num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid }));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type !== 'user') return;
+  const text = msg.message?.content || '';
+  console.log(JSON.stringify({ type: 'assistant', session_id: sid, message: { content: [{ type: 'tool_use', id: 'tu1', name: 'edit_file', input: { file_path: 'src/${name}.ts' } }] } }));
+  console.log(JSON.stringify({ type: 'user', session_id: sid, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', name: 'edit_file', input: { file_path: 'src/${name}.ts' }, content: 'ok' }] } }));
+  console.log(JSON.stringify({ type: 'stream_event', session_id: sid, event: { delta: { type: 'text_delta', text: '${name.toUpperCase()}_STREAM:' + text } } }));
+  console.log(JSON.stringify({ type: 'result', session_id: sid, is_error: false, result: '${name.toUpperCase()}_STREAM:' + text, duration_ms: 30, num_turns: 1 }));
+});
+`
+    );
+    return p;
+  };
+
+  // Mock 2: DSH (`dsh --profile acp`) ACP JSON-RPC 2.0 server with interactive permission request
+  const mockDshPath = path.join(tmpDir, 'mock-dsh.mjs');
+  fs.writeFileSync(
+    mockDshPath,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('dsh 0.9.0-mock'); process.exit(0); }
+const send = (o) => console.log(JSON.stringify(o));
+let pendingPromptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'dsh-acp-001' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    // Ask client for permission first
+    send({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'dsh-acp-001',
+        toolCall: { title: 'Write src/dsh.ts', kind: 'edit' },
+        options: [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'reject_once', kind: 'reject_once' }],
+      },
+    });
+    return;
+  }
+  // Client responded to permission request 901
+  if (msg.id === 901 && pendingPromptId !== null) {
+    const pid = pendingPromptId;
+    pendingPromptId = null;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dsh-acp-001', update: { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'write_to_file', rawInput: { path: 'src/dsh.ts' }, status: 'in_progress' } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dsh-acp-001', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', title: 'write_to_file', rawInput: { path: 'src/dsh.ts' }, status: 'completed' } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dsh-acp-001', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DSH_ACP_APPROVED_OK' } } } });
+    send({ jsonrpc: '2.0', id: pid, result: { stopReason: 'end_turn' } });
+  }
+});
+`
+  );
+
+  // Mock 3: ZCode (`zcode app-server --stdio`) native NDJSON RPC server
+  const mockZcodePath = path.join(tmpDir, 'mock-zcode.mjs');
+  fs.writeFileSync(
+    mockZcodePath,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('zcode 0.16.9-mock'); process.exit(0); }
+const send = (o) => console.log(JSON.stringify(o));
+// Server requests runtime preferences on startup
+send({ jsonrpc: '2.0', id: 701, method: 'session/requestRuntimePreferences', params: {} });
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'session/create') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'zcode-app-001' } });
+    return;
+  }
+  if (msg.method === 'session/send') {
+    const m = msg.params?.modelSelection?.modelId || 'default';
+    send({ jsonrpc: '2.0', method: 'session/delta', params: { sessionId: 'zcode-app-001', delta: 'ZCODE_OK:' + msg.params?.prompt + '|m=' + m } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { ok: true, usage: { total_tokens: 88 } } });
+  }
+});
+`
+  );
+
+  const mockCodebuddy = mockClaudeStyle('codebuddy');
+  const mockQoder = mockClaudeStyle('qoder');
+
+  const cfg = loadConfig({
+    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'v090-admin-key',
+    PI_SANDBOX_MODE: 'direct',
+    CODEBUDDY_PATH: mockCodebuddy,
+    QODER_PATH: mockQoder,
+    DSH_PATH: mockDshPath,
+    ZCODE_PATH: mockZcodePath,
+    ZCODE_MODEL: 'glm-5.4',
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v090-admin-key' };
+
+  try {
+    // 1) GET /pi/admin/backends lists all 6 backends
+    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    assert.equal(bList.ok, true);
+    assert.equal(bList.backends.codebuddy.installed, true);
+    assert.equal(bList.backends.qoder.installed, true);
+    assert.equal(bList.backends.dsh.installed, true);
+    assert.equal(bList.backends.dsh.protocol, 'acp');
+    assert.equal(bList.backends.zcode.installed, true);
+    assert.equal(bList.backends.zcode.protocol, 'app-server');
+
+    // 2) CodeBuddy stream-json session + unified /pi/admin/run
+    const cbPrompt = await fetch(`${base}/pi/admin/sessions/demo/cb-1/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'codebuddy', message: 'hello cb' }),
+    }).then((r) => r.json());
+    assert.equal(cbPrompt.ok, true);
+    assert.equal(cbPrompt.backend, 'codebuddy');
+    await new Promise((r) => setTimeout(r, 250));
+    const cbState = await fetch(`${base}/pi/admin/sessions/demo/cb-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    assert.equal(cbState.backend, 'codebuddy');
+    assert.equal(cbState.status, 'idle');
+    assert.ok(cbState.modifiedFiles.includes('src/codebuddy.ts'));
+
+    const cbSync = await fetch(`${base}/pi/admin/run`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'codebuddy', message: 'sync-cb' }),
+    }).then((r) => r.json());
+    assert.equal(cbSync.ok, true);
+    assert.equal(cbSync.backend, 'codebuddy');
+    assert.match(cbSync.response, /CODEBUDDY_SYNC:sync-cb/);
+
+    // 3) Qoder stream-json session + unified /pi/admin/run
+    const qSync = await fetch(`${base}/pi/admin/run`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'qoder', message: 'sync-qoder' }),
+    }).then((r) => r.json());
+    assert.equal(qSync.ok, true);
+    assert.equal(qSync.backend, 'qoder');
+    assert.match(qSync.response, /QODER_SYNC:sync-qoder/);
+
+    // 4) DSH ACP session with interactive permission UI approval
+    const dshPrompt = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'dsh', message: 'run dsh task', stopCondition: { autoApproveUi: false } }),
+    }).then((r) => r.json());
+    assert.equal(dshPrompt.ok, true);
+    assert.equal(dshPrompt.backend, 'dsh');
+    await new Promise((r) => setTimeout(r, 200));
+    const dshWait = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    assert.equal(dshWait.pendingUiRequests.length, 1);
+    const permId = dshWait.pendingUiRequests[0].id;
+    const uiRes = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/ui-response`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ id: permId, confirmed: true }),
+    }).then((r) => r.json());
+    assert.equal(uiRes.ok, true);
+    await new Promise((r) => setTimeout(r, 250));
+    const dshDone = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    assert.equal(dshDone.status, 'idle');
+    assert.equal(dshDone.state?.sessionId, 'dsh-acp-001');
+    assert.ok(dshDone.modifiedFiles.includes('src/dsh.ts'));
+
+    // 5) ZCode app-server --stdio session
+    const zPrompt = await fetch(`${base}/pi/admin/sessions/demo/zcode-1/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'zcode', message: 'build feature' }),
+    }).then((r) => r.json());
+    assert.equal(zPrompt.ok, true);
+    assert.equal(zPrompt.backend, 'zcode');
+    await new Promise((r) => setTimeout(r, 250));
+    const zDone = await fetch(`${base}/pi/admin/sessions/demo/zcode-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    assert.equal(zDone.backend, 'zcode');
+    assert.equal(zDone.status, 'idle');
+    assert.equal(zDone.state?.sessionId, 'zcode-app-001');
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v1.0.0: Admin Management Console (/pi/admin-ui), auto-probe & per-agent protocol switching (agy->acp, qoder->oneshot-json)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v100-'));
+
+  // Mock agy supporting --version, --help (stream-json + acp + -p), and `agy acp` JSON-RPC 2.0
+  const mockAgy = path.join(tmpDir, 'mock-agy-multi.mjs');
+  fs.writeFileSync(
+    mockAgy,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('agy 1.6.0-mock'); process.exit(0); }
+if (args.includes('--help')) { console.log('Usage: agy [-p] [--output-format stream-json] [acp]'); process.exit(0); }
+if (args[0] === 'acp') {
+  const send = (o) => console.log(JSON.stringify(o));
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+    if (msg.method === 'session/new') return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-acp-777' } });
+    if (msg.method === 'session/prompt') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-acp-777', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AGY_OVER_ACP_OK' } } } });
+      return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+}
+`
+  );
+
+  // Mock qoder supporting oneshot-json (-p --output-format json)
+  const mockQoder = path.join(tmpDir, 'mock-qoder-oneshot.mjs');
+  fs.writeFileSync(
+    mockQoder,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('qoder 2.1.0-mock'); process.exit(0); }
+if (args.includes('--help')) { console.log('Usage: qoder -p --output-format stream-json --acp'); process.exit(0); }
+const i = args.indexOf('-p');
+const prompt = i >= 0 ? args[i + 1] : '';
+console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT:' + prompt, is_error: false, num_turns: 1 }));
+`
+  );
+
+  const cfg = loadConfig({
+    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'v100-admin-key',
+    PI_SANDBOX_MODE: 'direct',
+    AGY_PATH: mockAgy,
+    QODER_PATH: mockQoder,
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v100-admin-key' };
+
+  try {
+    // 1) Standalone Management Console HTML (zero embedded secrets)
+    const uiRes = await fetch(`${base}/pi/admin-ui`);
+    assert.equal(uiRes.status, 200);
+    const uiHtml = await uiRes.text();
+    assert.match(uiHtml, /Agent Gateway 管理台/);
+    assert.ok(!uiHtml.includes('v100-admin-key'), 'Admin UI HTML must never embed PI_ADMIN_KEY');
+
+    // 2) Auto-probe detects agy & qoder + available protocols
+    const probe = await fetch(`${base}/pi/admin/backends/probe`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: '{}',
+    }).then((r) => r.json());
+    assert.equal(probe.ok, true);
+    assert.equal(probe.backends.agy.installed, true);
+    assert.ok(probe.backends.agy.detectedProtocols.includes('acp'));
+    assert.ok(probe.backends.agy.detectedProtocols.includes('stream-json'));
+    assert.equal(probe.backends.qoder.installed, true);
+
+    // 3) Persist runtime protocol switch: agy -> acp, qoder -> oneshot-json
+    const upd = await fetch(`${base}/pi/admin/backends`, {
+      method: 'PUT',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        defaultBackend: 'agy',
+        backends: {
+          agy: { protocol: 'acp' },
+          qoder: { protocol: 'oneshot-json' },
+        },
+      }),
+    }).then((r) => r.json());
+    assert.equal(upd.ok, true);
+    assert.equal(upd.defaultBackend, 'agy');
+    assert.equal(upd.backends.agy.protocol, 'acp');
+    assert.equal(upd.backends.qoder.protocol, 'oneshot-json');
+    assert.ok(fs.existsSync(path.join(tmpDir, 'backends.json')));
+
+    // 4) Running default backend (agy) now uses ACP JSON-RPC 2.0
+    const pAgy = await fetch(`${base}/pi/admin/sessions/mgmt/n1/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ message: 'test agy acp' }),
+    }).then((r) => r.json());
+    assert.equal(pAgy.ok, true);
+    assert.equal(pAgy.backend, 'agy');
+    assert.equal(pAgy.protocol, 'acp');
+    await new Promise((r) => setTimeout(r, 250));
+    const stAgy = await fetch(`${base}/pi/admin/sessions/mgmt/n1/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    assert.equal(stAgy.protocol, 'acp');
+    assert.equal(stAgy.outputText, 'AGY_OVER_ACP_OK');
+
+    // 5) Running qoder uses oneshot-json seamlessly inside unified session route
+    const pQ = await fetch(`${base}/pi/admin/sessions/mgmt/n2/prompt`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'qoder', message: 'hello-one' }),
+    }).then((r) => r.json());
+    assert.equal(pQ.ok, true);
+    assert.equal(pQ.protocol, 'oneshot-json');
+    await new Promise((r) => setTimeout(r, 250));
+    const stQ = await fetch(`${base}/pi/admin/sessions/mgmt/n2/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    assert.equal(stQ.outputText, 'QODER_ONESHOT:hello-one');
+
+    // 6) GET /pi/admin/sessions lists both active sessions with backend & protocol
+    const sList = await fetch(`${base}/pi/admin/sessions`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    assert.equal(sList.ok, true);
+    assert.equal(sList.sessions.length, 2);
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 {
   "name": "pi-runner",
-  "version": "0.7.1",
+  "version": "1.0.0",
   "private": true,
   "description": "Zero-dependency Node.js bridge service connecting Pi Coding Agent (pi --mode rpc) and Atlas Hybrid Canvas with dual Public Restricted / Full Admin permission modes.",
   "type": "module",

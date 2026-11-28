@@ -46,7 +46,46 @@ export function loadConfig(env = process.env) {
     atlasMcpCmd: String(env.ATLAS_MCP_CMD || 'node').trim(),
     atlasMcpArgs,
     elyfnInstallPath: String(env.ELYFN_INSTALL_PI_PATH || '/setup/install-pi?async=1').trim(),
+    defaultBackend: ['pi', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh'].includes(
+      String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
+    )
+      ? String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
+      : 'pi',
     piPath: String(env.PI_PATH || 'pi').trim(),
+    agyPath: String(env.AGY_PATH || 'agy').trim(),
+    agyProtocol: String(env.AGY_PROTOCOL || 'stream-json').trim().toLowerCase(),
+    agyModel: String(env.AGY_MODEL || '').trim(),
+    agyEffort: String(env.AGY_EFFORT || '').trim(),
+    agyAgent: String(env.AGY_AGENT || '').trim(),
+    agyMode: String(env.AGY_MODE || '').trim(),
+    agyDangerouslySkipPermissions:
+      env.AGY_DANGEROUSLY_SKIP_PERMISSIONS === 'true' || env.AGY_DANGEROUSLY_SKIP_PERMISSIONS === '1',
+    agyPrintTimeout: String(env.AGY_PRINT_TIMEOUT || '10m').trim(),
+    // CodeBuddy Code CLI
+    codebuddyPath: String(env.CODEBUDDY_PATH || 'codebuddy').trim(),
+    codebuddyProtocol: String(env.CODEBUDDY_PROTOCOL || 'stream-json').trim().toLowerCase(),
+    codebuddyModel: String(env.CODEBUDDY_MODEL || '').trim(),
+    codebuddyAgent: String(env.CODEBUDDY_AGENT || '').trim(),
+    codebuddyPermissionMode: String(env.CODEBUDDY_PERMISSION_MODE || 'auto').trim(),
+    codebuddyDangerouslySkipPermissions:
+      env.CODEBUDDY_DANGEROUSLY_SKIP_PERMISSIONS === 'true' || env.CODEBUDDY_DANGEROUSLY_SKIP_PERMISSIONS === '1',
+    // Qoder CLI
+    qoderPath: String(env.QODER_PATH || 'qoder').trim(),
+    qoderProtocol: String(env.QODER_PROTOCOL || 'stream-json').trim().toLowerCase(),
+    qoderModel: String(env.QODER_MODEL || '').trim(),
+    qoderPermissionMode: String(env.QODER_PERMISSION_MODE || 'accept_edits').trim(),
+    qoderYolo: env.QODER_YOLO === 'true' || env.QODER_YOLO === '1',
+    // ZCode CLI (Z.ai)
+    zcodePath: String(env.ZCODE_PATH || 'zcode').trim(),
+    zcodeProtocol: String(env.ZCODE_PROTOCOL || 'app-server').trim().toLowerCase() === 'acp' ? 'acp' : 'app-server',
+    zcodeProvider: String(env.ZCODE_PROVIDER || '').trim(),
+    zcodeModel: String(env.ZCODE_MODEL || '').trim(),
+    zcodeAutoApprove: env.ZCODE_AUTO_APPROVE === 'true' || env.ZCODE_AUTO_APPROVE === '1',
+    // DeepSeek Harness (dsh)
+    dshPath: String(env.DSH_PATH || 'dsh').trim(),
+    dshProtocol: String(env.DSH_PROTOCOL || 'acp').trim().toLowerCase(),
+    dshModel: String(env.DSH_MODEL || '').trim(),
+    dshAutoApprove: env.DSH_AUTO_APPROVE === 'true' || env.DSH_AUTO_APPROVE === '1',
     bwrapPath: String(env.BWRAP_PATH || 'bwrap').trim(),
     sandboxMode,
     corsOrigin: String(env.PI_RUNNER_CORS_ORIGIN || '*').trim(),
