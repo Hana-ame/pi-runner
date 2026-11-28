@@ -137,6 +137,7 @@ export function createPiRunnerServer(config, deps = {}) {
   const adminSessions = new Map();
   /** @type {Set<http.ServerResponse>} */
   const globalMuxSubscribers = new Set();
+  const globalMuxEvents = [];
 
   const startedAt = Date.now();
   let globalSeq = 0;
@@ -185,14 +186,12 @@ export function createPiRunnerServer(config, deps = {}) {
     state.events.push(envelope);
     if (state.events.length > 300) state.events.shift();
     broadcastSse(state.subscribers, eventName, payload, seq);
+    const mSeq = ++globalSeq;
+    const muxPayload = { room: state.room, nodeId: state.nodeId, seq, eventName, payload };
+    globalMuxEvents.push({ seq: mSeq, eventName: 'mux_event', payload: muxPayload });
+    if (globalMuxEvents.length > 300) globalMuxEvents.shift();
     if (globalMuxSubscribers.size > 0) {
-      const mSeq = ++globalSeq;
-      broadcastSse(
-        globalMuxSubscribers,
-        'mux_event',
-        { room: state.room, nodeId: state.nodeId, seq, eventName, payload },
-        mSeq
-      );
+      broadcastSse(globalMuxSubscribers, 'mux_event', muxPayload, mSeq);
     }
   }
 
@@ -631,7 +630,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
-          version: '0.5.0',
+          version: '0.5.1',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           piPath: config.piPath,
           piInstalled: piCheck.installed,
@@ -770,9 +769,10 @@ export function createPiRunnerServer(config, deps = {}) {
         return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
       }
 
-      // Global multiplexed SSE stream across ALL admin sessions (avoids HTTP/1.1 6-connection wall)
+      // Global multiplexed SSE stream across ALL admin sessions with Last-Event-ID / afterSeq replay
       if (method === 'GET' && pathname === '/pi/admin/events/stream') {
-        return handleSseStream(req, res, globalMuxSubscribers, [], 0, null);
+        const afterSeq = parseAfterSeq(req, urlObj);
+        return handleSseStream(req, res, globalMuxSubscribers, globalMuxEvents, afterSeq, null);
       }
 
       // Discover native host `~/.pi/agent/sessions/**/*.jsonl` files
