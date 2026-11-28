@@ -17,6 +17,25 @@ function parsePositiveInt(raw, fallback, min = 1, max = Number.MAX_SAFE_INTEGER)
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+function parseBindAddr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (s.startsWith('[')) {
+    const m = s.match(/^\[([^\]]+)\]:(\d+)$/);
+    if (m) return { host: m[1], port: Number(m[2]) };
+    return null;
+  }
+  const idx = s.lastIndexOf(':');
+  if (idx > 0 && idx < s.length - 1) {
+    const host = s.slice(0, idx).trim();
+    const port = Number(s.slice(idx + 1).trim());
+    if (host && Number.isFinite(port) && port >= 1 && port <= 65535) {
+      return { host, port: Math.floor(port) };
+    }
+  }
+  return null;
+}
+
 export function loadConfig(env = process.env) {
   const dataDir = path.resolve(env.PI_RUNNER_DATA_DIR || './data/pi-runner');
   const sandboxModeRaw = String(env.PI_SANDBOX_MODE || 'auto').trim().toLowerCase();
@@ -32,8 +51,8 @@ export function loadConfig(env = process.env) {
   );
 
   return {
-    host: String(env.PI_RUNNER_HOST || '127.0.0.1').trim(),
-    port: parsePositiveInt(env.PI_RUNNER_PORT || env.PORT, 4000, 1, 65535),
+    host: (parseBindAddr(env.PI_RUNNER_ADDR || env.BIND_ADDR)?.host || String(env.PI_RUNNER_HOST || env.HOST || '127.0.0.1').trim()),
+    port: parsePositiveInt(parseBindAddr(env.PI_RUNNER_ADDR || env.BIND_ADDR)?.port || env.PI_RUNNER_PORT || env.PORT, 4000, 1, 65535),
     dataDir,
     sessionsDir: useHostSessions ? path.join(piCodingAgentDir, 'sessions') : path.join(dataDir, 'sessions'),
     piCodingAgentDir,
@@ -46,7 +65,7 @@ export function loadConfig(env = process.env) {
     atlasMcpCmd: String(env.ATLAS_MCP_CMD || 'node').trim(),
     atlasMcpArgs,
     elyfnInstallPath: String(env.ELYFN_INSTALL_PI_PATH || '/setup/install-pi?async=1').trim(),
-    defaultBackend: ['pi', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh'].includes(
+    defaultBackend: ['pi', 'claude', 'codex', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh', 'muse', 'opencode', 'cursor', 'kiro'].includes(
       String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
     )
       ? String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
@@ -86,6 +105,38 @@ export function loadConfig(env = process.env) {
     dshProtocol: String(env.DSH_PROTOCOL || 'acp').trim().toLowerCase(),
     dshModel: String(env.DSH_MODEL || '').trim(),
     dshAutoApprove: env.DSH_AUTO_APPROVE === 'true' || env.DSH_AUTO_APPROVE === '1',
+    // Claude Code CLI
+    claudePath: String(env.CLAUDE_PATH || 'claude').trim(),
+    claudeProtocol: String(env.CLAUDE_PROTOCOL || 'stream-json').trim().toLowerCase(),
+    claudeModel: String(env.CLAUDE_MODEL || '').trim(),
+    claudePermissionMode: String(env.CLAUDE_PERMISSION_MODE || 'acceptEdits').trim(),
+    claudeDangerouslySkipPermissions:
+      env.CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS === 'true' || env.CLAUDE_DANGEROUSLY_SKIP_PERMISSIONS === '1',
+    // OpenAI Codex CLI
+    codexPath: String(env.CODEX_PATH || 'codex').trim(),
+    codexProtocol: String(env.CODEX_PROTOCOL || 'app-server').trim().toLowerCase(),
+    codexModel: String(env.CODEX_MODEL || '').trim(),
+    codexAutoApprove: env.CODEX_AUTO_APPROVE === 'true' || env.CODEX_AUTO_APPROVE === '1',
+    // Meta Muse Code CLI
+    musePath: String(env.MUSE_PATH || 'muse').trim(),
+    museProtocol: String(env.MUSE_PROTOCOL || 'headless').trim().toLowerCase(),
+    museModel: String(env.MUSE_MODEL || '').trim(),
+    museAutoApprove: env.MUSE_AUTO_APPROVE === 'true' || env.MUSE_AUTO_APPROVE === '1',
+    // OpenCode CLI
+    opencodePath: String(env.OPENCODE_PATH || 'opencode').trim(),
+    opencodeProtocol: String(env.OPENCODE_PROTOCOL || 'acp').trim().toLowerCase(),
+    opencodeModel: String(env.OPENCODE_MODEL || '').trim(),
+    opencodeAutoApprove: env.OPENCODE_AUTO_APPROVE === 'true' || env.OPENCODE_AUTO_APPROVE === '1',
+    // Cursor CLI
+    cursorPath: String(env.CURSOR_PATH || 'agent').trim(),
+    cursorProtocol: String(env.CURSOR_PROTOCOL || 'acp').trim().toLowerCase(),
+    cursorModel: String(env.CURSOR_MODEL || '').trim(),
+    cursorAutoApprove: env.CURSOR_AUTO_APPROVE === 'true' || env.CURSOR_AUTO_APPROVE === '1',
+    // AWS Kiro CLI
+    kiroPath: String(env.KIRO_PATH || 'kiro-cli').trim(),
+    kiroProtocol: String(env.KIRO_PROTOCOL || 'acp').trim().toLowerCase(),
+    kiroModel: String(env.KIRO_MODEL || '').trim(),
+    kiroAutoApprove: env.KIRO_AUTO_APPROVE === 'true' || env.KIRO_AUTO_APPROVE === '1',
     bwrapPath: String(env.BWRAP_PATH || 'bwrap').trim(),
     sandboxMode,
     corsOrigin: String(env.PI_RUNNER_CORS_ORIGIN || '*').trim(),

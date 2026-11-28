@@ -1,12 +1,13 @@
 /**
  * @file src/backendRegistry.js
  * @description Unified registry, auto-detection prober, and persistent runtime settings store
- * for all 6 supported Coding Agent CLIs and their selectable access protocols.
+ * for 12 supported Coding Agent CLIs and their selectable access protocols.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { resolveCrossPlatformSpawn } from './platform.js';
 
 export const BACKEND_CATALOG = {
   pi: {
@@ -18,6 +19,30 @@ export const BACKEND_CATALOG = {
       { id: 'pi-rpc', label: 'pi --mode rpc（常驻 JSONL RPC）', interactiveUi: true, streaming: true },
     ],
     installHint: 'npm install -g @earendil-works/pi-coding-agent（需 Node >= 22.19）',
+  },
+  claude: {
+    id: 'claude',
+    label: 'Claude Code',
+    vendor: 'Anthropic',
+    defaultProtocol: 'stream-json',
+    protocols: [
+      { id: 'stream-json', label: 'stream-json（常驻双向流 + partial）', interactiveUi: false, streaming: true },
+      { id: 'oneshot-json', label: '-p --output-format json（单次无头续聊）', interactiveUi: false, streaming: false },
+      { id: 'acp', label: 'ACP 模式（将路径设为 claude-code-acp）', interactiveUi: true, streaming: true },
+    ],
+    installHint: 'npm install -g @anthropic-ai/claude-code 并完成登录或配置 ANTHROPIC_API_KEY',
+  },
+  codex: {
+    id: 'codex',
+    label: 'OpenAI Codex CLI',
+    vendor: 'OpenAI',
+    defaultProtocol: 'app-server',
+    protocols: [
+      { id: 'app-server', label: 'codex app-server（原生 JSON-RPC over stdio）', interactiveUi: true, streaming: true },
+      { id: 'oneshot-json', label: 'codex exec --json（单次无头 JSONL）', interactiveUi: false, streaming: false },
+      { id: 'acp', label: 'ACP 模式（将路径设为 codex-acp）', interactiveUi: true, streaming: true },
+    ],
+    installHint: 'npm install -g @openai/codex 并完成登录或配置 OPENAI_API_KEY',
   },
   agy: {
     id: 'agy',
@@ -62,7 +87,7 @@ export const BACKEND_CATALOG = {
     defaultProtocol: 'app-server',
     protocols: [
       { id: 'app-server', label: 'zcode app-server --stdio（原生双向 NDJSON）', interactiveUi: true, streaming: true },
-      { id: 'acp', label: 'ACP 模式（配合 zcode-acp 桥接）', interactiveUi: true, streaming: true },
+      { id: 'acp', label: 'ACP 模式（将路径设为 zcode-acp）', interactiveUi: true, streaming: true },
       { id: 'oneshot-json', label: '--prompt --json（单次无头直出）', interactiveUi: false, streaming: false },
     ],
     installHint: 'npm install -g zcode-app-cli@latest 并完成登录',
@@ -78,18 +103,76 @@ export const BACKEND_CATALOG = {
     ],
     installHint: 'npm install -g @deepseek-ai/dsh',
   },
+  muse: {
+    id: 'muse',
+    label: 'Muse Code CLI',
+    vendor: 'Meta AI',
+    defaultProtocol: 'headless',
+    protocols: [
+      { id: 'headless', label: 'muse exec（单次无头执行）', interactiveUi: false, streaming: false },
+      { id: 'acp', label: 'ACP 模式（将路径设为 muse-acp / muse-code-acp）', interactiveUi: true, streaming: true },
+    ],
+    installHint: 'curl -fsSL https://dev.meta.ai/install.sh | bash',
+  },
+  opencode: {
+    id: 'opencode',
+    label: 'OpenCode CLI',
+    vendor: 'OpenCode (OSS)',
+    defaultProtocol: 'acp',
+    protocols: [
+      { id: 'acp', label: 'opencode acp（内置标准 ACP + 权限弹窗）', interactiveUi: true, streaming: true },
+      { id: 'oneshot-json', label: 'opencode run --format json（单次无头 JSONL）', interactiveUi: false, streaming: false },
+    ],
+    installHint: 'curl -fsSL https://opencode.ai/v2/install | bash',
+  },
+  cursor: {
+    id: 'cursor',
+    label: 'Cursor CLI (agent)',
+    vendor: 'Cursor',
+    defaultProtocol: 'acp',
+    protocols: [
+      { id: 'acp', label: 'agent acp（官方 ACP JSON-RPC）', interactiveUi: true, streaming: true },
+      { id: 'stream-json', label: 'stream-json（常驻双向流）', interactiveUi: false, streaming: true },
+      { id: 'oneshot-json', label: '-p --output-format json（单次无头直出）', interactiveUi: false, streaming: false },
+    ],
+    installHint: '安装 Cursor CLI（默认命令 `agent` 或 `cursor-agent`）并登录',
+  },
+  kiro: {
+    id: 'kiro',
+    label: 'Kiro CLI',
+    vendor: 'AWS',
+    defaultProtocol: 'acp',
+    protocols: [
+      { id: 'acp', label: 'kiro-cli acp（官方 ACP JSON-RPC + 权限弹窗）', interactiveUi: true, streaming: true },
+      { id: 'headless', label: 'kiro-cli chat --no-interactive（单次无头任务）', interactiveUi: false, streaming: false },
+    ],
+    installHint: '安装 AWS Kiro CLI (`kiro-cli`) 并完成登录',
+  },
 };
+
+for (const entry of Object.values(BACKEND_CATALOG)) {
+  if (!entry.protocols.some((p) => p.id === 'terminal')) {
+    entry.protocols.push({
+      id: 'terminal',
+      label: 'terminal（原始终端透传 / 交互式 stdin-stdout）',
+      interactiveUi: true,
+      streaming: true,
+    });
+  }
+}
 
 export const BACKEND_IDS = Object.keys(BACKEND_CATALOG);
 
 function runQuickCmd(binPath, args, timeoutMs = 2500) {
   try {
-    const isJsScript = /\.(?:m?js|cjs)$/i.test(String(binPath));
-    const res = spawnSync(
-      isJsScript ? process.execPath : binPath,
-      isJsScript ? [binPath, ...args] : args,
-      { encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] }
-    );
+    const spec = resolveCrossPlatformSpawn(binPath, args);
+    const res = spawnSync(spec.cmd, spec.args, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     return {
       ok: res.status === 0,
       enoent: Boolean(res.error && res.error.code === 'ENOENT'),
@@ -101,9 +184,6 @@ function runQuickCmd(binPath, args, timeoutMs = 2500) {
   }
 }
 
-/**
- * Probes a CLI binary for installation, version, and best-effort protocol capability flags.
- */
 export function probeBackendCapabilities(backendId, binPath) {
   const meta = BACKEND_CATALOG[backendId];
   if (!meta) {
@@ -122,24 +202,22 @@ export function probeBackendCapabilities(backendId, binPath) {
   }
 
   const versionLine = (ver.stdout || ver.stderr).trim().split(/\r?\n/)[0] || 'installed';
-
-  // Best-effort --help inspection to report which protocols are visibly supported by this binary
   const help = runQuickCmd(binPath, ['--help'], 2000);
   const helpText = `${help.stdout}\n${help.stderr}`.toLowerCase();
   const detectedProtocols = [];
 
   for (const p of meta.protocols) {
     if (!help.ok || !helpText.trim()) {
-      // Mock or minimal binary without --help: assume catalog protocols are selectable
       detectedProtocols.push(p.id);
       continue;
     }
     if (p.id === 'pi-rpc' && (helpText.includes('rpc') || helpText.includes('--mode'))) detectedProtocols.push(p.id);
     else if (p.id === 'stream-json' && helpText.includes('stream-json')) detectedProtocols.push(p.id);
     else if (p.id === 'acp' && helpText.includes('acp')) detectedProtocols.push(p.id);
-    else if (p.id === 'oneshot-json' && (helpText.includes('--print') || helpText.includes('-p') || helpText.includes('--prompt'))) detectedProtocols.push(p.id);
+    else if (p.id === 'oneshot-json' && (helpText.includes('--print') || helpText.includes('-p') || helpText.includes('--prompt') || helpText.includes('exec') || helpText.includes('run'))) detectedProtocols.push(p.id);
     else if (p.id === 'app-server' && helpText.includes('app-server')) detectedProtocols.push(p.id);
-    else if (p.id === 'headless' && helpText.includes('headless')) detectedProtocols.push(p.id);
+    else if (p.id === 'headless' && (helpText.includes('headless') || helpText.includes('exec') || helpText.includes('chat'))) detectedProtocols.push(p.id);
+    else if (p.id === 'terminal') detectedProtocols.push(p.id);
   }
 
   return {
@@ -155,58 +233,18 @@ export function getDefaultBackendSettings(config) {
   return {
     defaultBackend: config.defaultBackend || 'pi',
     backends: {
-      pi: {
-        enabled: true,
-        binPath: config.piPath || 'pi',
-        protocol: 'pi-rpc',
-        model: '',
-        permissionMode: '',
-        autoApprove: false,
-      },
-      agy: {
-        enabled: true,
-        binPath: config.agyPath || 'agy',
-        protocol: config.agyProtocol || 'stream-json',
-        model: config.agyModel || '',
-        effort: config.agyEffort || '',
-        agent: config.agyAgent || '',
-        permissionMode: config.agyMode || '',
-        autoApprove: Boolean(config.agyDangerouslySkipPermissions),
-      },
-      codebuddy: {
-        enabled: true,
-        binPath: config.codebuddyPath || 'codebuddy',
-        protocol: config.codebuddyProtocol || 'stream-json',
-        model: config.codebuddyModel || '',
-        agent: config.codebuddyAgent || '',
-        permissionMode: config.codebuddyPermissionMode || 'auto',
-        autoApprove: Boolean(config.codebuddyDangerouslySkipPermissions),
-      },
-      qoder: {
-        enabled: true,
-        binPath: config.qoderPath || 'qoder',
-        protocol: config.qoderProtocol || 'stream-json',
-        model: config.qoderModel || '',
-        permissionMode: config.qoderPermissionMode || 'accept_edits',
-        autoApprove: Boolean(config.qoderYolo),
-      },
-      zcode: {
-        enabled: true,
-        binPath: config.zcodePath || 'zcode',
-        protocol: config.zcodeProtocol || 'app-server',
-        provider: config.zcodeProvider || '',
-        model: config.zcodeModel || '',
-        permissionMode: '',
-        autoApprove: Boolean(config.zcodeAutoApprove),
-      },
-      dsh: {
-        enabled: true,
-        binPath: config.dshPath || 'dsh',
-        protocol: config.dshProtocol || 'acp',
-        model: config.dshModel || '',
-        permissionMode: '',
-        autoApprove: Boolean(config.dshAutoApprove),
-      },
+      pi: { enabled: true, binPath: config.piPath || 'pi', protocol: 'pi-rpc', model: '', permissionMode: '', autoApprove: false },
+      claude: { enabled: true, binPath: config.claudePath || 'claude', protocol: config.claudeProtocol || 'stream-json', model: config.claudeModel || '', permissionMode: config.claudePermissionMode || 'acceptEdits', autoApprove: Boolean(config.claudeDangerouslySkipPermissions) },
+      codex: { enabled: true, binPath: config.codexPath || 'codex', protocol: config.codexProtocol || 'app-server', model: config.codexModel || '', permissionMode: '', autoApprove: Boolean(config.codexAutoApprove) },
+      agy: { enabled: true, binPath: config.agyPath || 'agy', protocol: config.agyProtocol || 'stream-json', model: config.agyModel || '', effort: config.agyEffort || '', agent: config.agyAgent || '', permissionMode: config.agyMode || '', autoApprove: Boolean(config.agyDangerouslySkipPermissions) },
+      codebuddy: { enabled: true, binPath: config.codebuddyPath || 'codebuddy', protocol: config.codebuddyProtocol || 'stream-json', model: config.codebuddyModel || '', agent: config.codebuddyAgent || '', permissionMode: config.codebuddyPermissionMode || 'auto', autoApprove: Boolean(config.codebuddyDangerouslySkipPermissions) },
+      qoder: { enabled: true, binPath: config.qoderPath || 'qoder', protocol: config.qoderProtocol || 'stream-json', model: config.qoderModel || '', permissionMode: config.qoderPermissionMode || 'accept_edits', autoApprove: Boolean(config.qoderYolo) },
+      zcode: { enabled: true, binPath: config.zcodePath || 'zcode', protocol: config.zcodeProtocol || 'app-server', provider: config.zcodeProvider || '', model: config.zcodeModel || '', permissionMode: '', autoApprove: Boolean(config.zcodeAutoApprove) },
+      dsh: { enabled: true, binPath: config.dshPath || 'dsh', protocol: config.dshProtocol || 'acp', model: config.dshModel || '', permissionMode: '', autoApprove: Boolean(config.dshAutoApprove) },
+      muse: { enabled: true, binPath: config.musePath || 'muse', protocol: config.museProtocol || 'headless', model: config.museModel || '', permissionMode: '', autoApprove: Boolean(config.museAutoApprove) },
+      opencode: { enabled: true, binPath: config.opencodePath || 'opencode', protocol: config.opencodeProtocol || 'acp', model: config.opencodeModel || '', permissionMode: '', autoApprove: Boolean(config.opencodeAutoApprove) },
+      cursor: { enabled: true, binPath: config.cursorPath || 'agent', protocol: config.cursorProtocol || 'acp', model: config.cursorModel || '', permissionMode: '', autoApprove: Boolean(config.cursorAutoApprove) },
+      kiro: { enabled: true, binPath: config.kiroPath || 'kiro-cli', protocol: config.kiroProtocol || 'acp', model: config.kiroModel || '', permissionMode: '', autoApprove: Boolean(config.kiroAutoApprove) },
     },
   };
 }
@@ -217,9 +255,6 @@ export function isValidProtocol(backendId, protocolId) {
   return meta.protocols.some((p) => p.id === protocolId);
 }
 
-/**
- * Manages persisted `<dataDir>/backends.json` overrides + cached auto-detection probe results.
- */
 export function createBackendManager(config, customProbers = {}) {
   const settingsFile = path.join(config.dataDir, 'backends.json');
   let settings = getDefaultBackendSettings(config);
@@ -253,7 +288,7 @@ export function createBackendManager(config, customProbers = {}) {
         }
       }
     } catch {
-      // ignore corrupted override file; keep defaults
+      // ignore corrupted override file
     }
   }
 

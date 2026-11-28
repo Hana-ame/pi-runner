@@ -5,6 +5,7 @@
 
 import { spawn } from 'node:child_process';
 import { StrictLfJsonlDecoder, encodeJsonlFrame } from './jsonlFramer.js';
+import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 
 export class PiRpcProcess {
   constructor({ cmd, args, cwd, env, isolated = 'direct', onEvent, onExit }) {
@@ -27,9 +28,12 @@ export class PiRpcProcess {
 
   start() {
     if (this.child) return;
-    const child = spawn(this.cmd, this.args, {
+    const spec = resolveCrossPlatformSpawn(this.cmd, this.args);
+    const child = spawn(spec.cmd, spec.args, {
       cwd: this.cwd,
       env: this.env,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
@@ -146,7 +150,7 @@ export class PiRpcProcess {
 
       const killTimer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          safeKillChild(child, 'SIGKILL');
         } catch {
           // ignore
         }
@@ -160,7 +164,7 @@ export class PiRpcProcess {
         // ignore
       }
       try {
-        child.kill('SIGTERM');
+        safeKillChild(child, 'SIGTERM');
       } catch {
         // ignore
       }

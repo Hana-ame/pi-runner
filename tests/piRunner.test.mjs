@@ -828,7 +828,7 @@ rl.on('line', (line) => {
     // 1) Health check
     const health = await fetch(`${base}/pi/health`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.0.0');
+    assert.equal(health.version, '1.2.0');
     assert.equal(health.agyInstalled, true);
 
     // 2) Persistent stream-json session: turn 1 + turn 2 on same child process
@@ -1238,6 +1238,219 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
     const sList = await fetch(`${base}/pi/admin/sessions`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
     assert.equal(sList.ok, true);
     assert.equal(sList.sessions.length, 2);
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v1.1.0: 12-agent universal gateway (claude, codex, muse, opencode, cursor, kiro)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v110-'));
+
+  const makeMockAcp = (name, expectSubcmd) => {
+    const p = path.join(tmpDir, `mock-${name}.mjs`);
+    fs.writeFileSync(
+      p,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('${name} 1.0.0-mock'); process.exit(0); }
+if (args.includes('--help')) { console.log('Usage: ${name} ${expectSubcmd || ''} acp exec run chat -p --output-format stream-json'); process.exit(0); }
+if (args[0] === 'exec' || args[0] === 'run' || args[0] === 'chat') {
+  console.log('${name.toUpperCase()}_HEADLESS:' + args[args.length - 1]);
+  process.exit(0);
+}
+if (args[0] === 'app-server') {
+  const send = (o) => console.log(JSON.stringify(o));
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'session/create') return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '${name}-as-1' } });
+    if (msg.method === 'session/send') {
+      send({ jsonrpc: '2.0', method: 'session/delta', params: { delta: '${name.toUpperCase()}_APPSERVER:' + msg.params?.prompt } });
+      return send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    }
+  });
+} else if (args[0] === 'acp') {
+  const send = (o) => console.log(JSON.stringify(o));
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+    if (msg.method === 'session/new') return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '${name}-acp-1' } });
+    if (msg.method === 'session/prompt') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '${name.toUpperCase()}_ACP_OK' } } } });
+      return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+} else {
+// Claude stream-json
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: '${name}-sj-1' }));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type !== 'user') return;
+  console.log(JSON.stringify({ type: 'stream_event', session_id: '${name}-sj-1', event: { delta: { type: 'text_delta', text: '${name.toUpperCase()}_STREAM:' + msg.message?.content } } }));
+  console.log(JSON.stringify({ type: 'result', session_id: '${name}-sj-1', is_error: false, result: '${name.toUpperCase()}_STREAM:' + msg.message?.content, num_turns: 1 }));
+});
+}
+`
+    );
+    return p;
+  };
+
+  const cfg = loadConfig({
+    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'v110-admin-key',
+    PI_SANDBOX_MODE: 'direct',
+    CLAUDE_PATH: makeMockAcp('claude', '-p'),
+    CODEX_PATH: makeMockAcp('codex', 'app-server'),
+    MUSE_PATH: makeMockAcp('muse', 'exec'),
+    OPENCODE_PATH: makeMockAcp('opencode', 'acp'),
+    CURSOR_PATH: makeMockAcp('cursor', 'acp'),
+    KIRO_PATH: makeMockAcp('kiro', 'acp'),
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v110-admin-key' };
+
+  try {
+    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v110-admin-key' } }).then((r) => r.json());
+    assert.equal(Object.keys(bList.backends).length, 12);
+    for (const id of ['claude', 'codex', 'muse', 'opencode', 'cursor', 'kiro']) {
+      assert.equal(bList.backends[id].installed, true, `${id} should be detected`);
+    }
+
+    // Smoke test all 6 new backends
+    const checks = [
+      { id: 'claude', expect: 'CLAUDE_STREAM:hi-claude' },
+      { id: 'codex', expect: 'CODEX_APPSERVER:hi-codex' },
+      { id: 'muse', expect: 'MUSE_HEADLESS:hi-muse' },
+      { id: 'opencode', expect: 'OPENCODE_ACP_OK' },
+      { id: 'cursor', expect: 'CURSOR_ACP_OK' },
+      { id: 'kiro', expect: 'KIRO_ACP_OK' },
+    ];
+    for (const c of checks) {
+      const pr = await fetch(`${base}/pi/admin/sessions/u12/${c.id}/prompt`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ backend: c.id, message: `hi-${c.id}` }),
+      }).then((r) => r.json());
+      assert.equal(pr.ok, true, `${c.id} prompt failed`);
+    }
+    await new Promise((r) => setTimeout(r, 350));
+    for (const c of checks) {
+      const st = await fetch(`${base}/pi/admin/sessions/u12/${c.id}/state`, {
+        headers: { 'X-Pi-Admin-Key': 'v110-admin-key' },
+      }).then((r) => r.json());
+      assert.equal(st.outputText, c.expect, `${c.id} output mismatch`);
+    }
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('v1.2.0: native Windows spawn/env compatibility + Terminal Passthrough Mode (/pi/terminal & /terminal-input)', async () => {
+  const { resolveCrossPlatformSpawn } = await import('../src/platform.js');
+  const { buildSanitizedChildEnv, buildHostCliChildEnv } = await import('../src/sandbox.js');
+
+  const addrCfg1 = loadConfig({ PI_RUNNER_ADDR: '0.0.0.0:4555' });
+  assert.equal(addrCfg1.host, '0.0.0.0');
+  assert.equal(addrCfg1.port, 4555);
+  const addrCfg2 = loadConfig({ PI_RUNNER_ADDR: '[::1]:4666' });
+  assert.equal(addrCfg2.host, '::1');
+  assert.equal(addrCfg2.port, 4666);
+
+  // 1) Windows spawn spec: bare/cmd uses shell:true + windowsHide:true; .exe & .mjs use shell:false
+  const winCmd = resolveCrossPlatformSpawn('claude', ['-p', 'hello world'], { platform: 'win32' });
+  assert.equal(winCmd.shell, true);
+  assert.equal(winCmd.windowsHide, true);
+  assert.equal(winCmd.args[1], '"hello world"');
+
+  const winExe = resolveCrossPlatformSpawn('C:\\tools\\agy.exe', ['--version'], { platform: 'win32' });
+  assert.equal(winExe.shell, false);
+  assert.equal(winExe.windowsHide, true);
+
+  // 2) Case-insensitive Windows env preservation + secret stripping
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v120-'));
+  const fakeWinEnv = {
+    Path: 'C:\\Windows\\System32',
+    SystemRoot: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    USERPROFILE: 'C:\\Users\\dev',
+    APPDATA: 'C:\\Users\\dev\\AppData\\Roaming',
+    PI_ADMIN_KEY: 'super-secret',
+    GITHUB_TOKEN: 'ghp_secret',
+  };
+  const guestEnv = buildSanitizedChildEnv(fakeWinEnv, tmpDir);
+  assert.equal(guestEnv.Path, 'C:\\Windows\\System32');
+  assert.equal(guestEnv.SystemRoot, 'C:\\Windows');
+  assert.equal(guestEnv.ComSpec, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(guestEnv.PI_ADMIN_KEY, undefined);
+  assert.equal(guestEnv.GITHUB_TOKEN, undefined);
+
+  const hostCliEnv = buildHostCliChildEnv(fakeWinEnv, tmpDir, [], null, true);
+  assert.equal(hostCliEnv.USERPROFILE, 'C:\\Users\\dev');
+  assert.equal(hostCliEnv.APPDATA, 'C:\\Users\\dev\\AppData\\Roaming');
+  assert.equal(hostCliEnv.PI_ADMIN_KEY, undefined);
+
+  // 3) Terminal Passthrough Mode live I/O + /pi/terminal HTML
+  const mockTty = path.join(tmpDir, 'mock-tty.mjs');
+  fs.writeFileSync(
+    mockTty,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+if (process.argv.includes('--version')) { console.log('tty 1.0'); process.exit(0); }
+console.log('READY>');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  console.log('ECHO:' + line.trim());
+});
+`
+  );
+
+  const cfg = loadConfig({
+    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'v120-admin-key',
+    PI_SANDBOX_MODE: 'direct',
+    AGY_PATH: mockTty,
+    AGY_PROTOCOL: 'terminal',
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v120-admin-key' };
+
+  try {
+    const htmlRes = await fetch(`${base}/pi/terminal/win/t1`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /Terminal 透传/);
+    assert.ok(!html.includes('v120-admin-key'));
+
+    const inpRes = await fetch(`${base}/pi/admin/sessions/win/t1/terminal-input`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ backend: 'agy', data: 'hello-terminal\n' }),
+    }).then((r) => r.json());
+    assert.equal(inpRes.ok, true);
+
+    await new Promise((r) => setTimeout(r, 350));
+    const st = await fetch(`${base}/pi/admin/sessions/win/t1/state`, {
+      headers: { 'X-Pi-Admin-Key': 'v120-admin-key' },
+    }).then((r) => r.json());
+    assert.equal(st.protocol, 'terminal');
+    assert.match(st.outputText, /READY>/);
+    assert.match(st.outputText, /ECHO:hello-terminal/);
   } finally {
     await closeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -11,16 +11,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { StrictLfJsonlDecoder, encodeJsonlFrame } from './jsonlFramer.js';
+import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 import { extractToolFilePath } from './streamJsonBridge.js';
 
 export const JSONRPC_STDIO_BACKENDS = new Set(['dsh', 'zcode']);
 
 function resolveCliSpawn(binPath, args) {
-  const isJsScript = /\.(?:m?js|cjs)$/i.test(String(binPath));
-  return {
-    cmd: isJsScript ? process.execPath : binPath,
-    args: isJsScript ? [binPath, ...args] : args,
-  };
+  return resolveCrossPlatformSpawn(binPath, args);
 }
 
 function loadSavedRpcSessionId(sessionDir, backend) {
@@ -110,11 +107,17 @@ export class JsonRpcStdioProcess {
     if (this.backend === 'dsh') {
       return ['--profile', 'acp', ...this.extraArgs];
     }
-    if (this.backend === 'agy') {
+    if (this.backend === 'agy' || this.backend === 'opencode' || this.backend === 'cursor' || this.backend === 'kiro') {
       return ['acp', ...this.extraArgs];
     }
     if (this.backend === 'qoder' || this.backend === 'codebuddy') {
       return ['--acp', ...this.extraArgs];
+    }
+    if (this.backend === 'codex') {
+      if (this.protocol === 'acp') {
+        return [...this.extraArgs];
+      }
+      return ['app-server', ...this.extraArgs];
     }
     if (this.backend === 'zcode') {
       if (this.protocol === 'acp') {
@@ -122,6 +125,7 @@ export class JsonRpcStdioProcess {
       }
       return ['app-server', '--stdio', ...this.extraArgs];
     }
+    // claude-code-acp / muse-acp standalone ACP servers take no subcommand
     return [...this.extraArgs];
   }
 
@@ -134,6 +138,8 @@ export class JsonRpcStdioProcess {
     const child = spawn(spec.cmd, spec.args, {
       cwd: this.cwd,
       env: this.env,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
@@ -717,7 +723,7 @@ export class JsonRpcStdioProcess {
       child.once('exit', done);
       const killTimer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          safeKillChild(child, 'SIGKILL');
         } catch {
           // ignore
         }
@@ -730,7 +736,7 @@ export class JsonRpcStdioProcess {
         // ignore
       }
       try {
-        child.kill('SIGTERM');
+        safeKillChild(child, 'SIGTERM');
       } catch {
         // ignore
       }

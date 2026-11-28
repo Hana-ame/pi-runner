@@ -72,3 +72,19 @@ npm start    # 默认监听 http://127.0.0.1:4000
 - **自动探知**：自动扫描宿主机 6 个 Agent（`pi` / `agy` / `codebuddy` / `qoder` / `zcode` / `dsh`）的安装状态、版本号与 CLI 支持的协议能力，可随时点击「重新探知全部 Agent」（`POST /pi/admin/backends/probe`）。
 - **每 Agent 接入协议可选并持久化**：可为每个 Agent 独立切换接入协议（如 `agy` 可在 `stream-json` / `acp` / `oneshot-json` 间切换；`zcode` 可在 `app-server` / `acp` / `oneshot-json` 间切换；`dsh` 可在 `acp` / `headless` 间切换），配置原子持久化到 `<PI_RUNNER_DATA_DIR>/backends.json`（`PUT /pi/admin/backends`），无需重启服务。
 - **在线联调与会话监控**：页面内置快速测试器（任选 Agent + 协议发送测试）与活跃会话列表（`GET /pi/admin/sessions`），一键跳转会话页与独立编辑器。
+
+## 12 大 Coding Agent 全家桶支持（v1.1.0）
+
+在原有 6 个后端基础上，新增内置适配并自动探知以下 6 个主流 CLI（共 **12** 个，均可在 `/pi/admin-ui` 按需勾选「仅看已安装」并自由切换接入协议）：
+
+- `claude`（Claude Code）：`stream-json` / `oneshot-json` / `acp`（`claude-code-acp`）
+- `codex`（OpenAI Codex CLI）：`app-server` / `oneshot-json`（`codex exec --json`） / `acp`（`codex-acp`）
+- `muse`（Meta Muse Code CLI）：`headless`（`muse exec`） / `acp`（`muse-acp`）
+- `opencode`（OpenCode 开源 CLI）：`acp`（`opencode acp`） / `oneshot-json`（`opencode run --format json`）
+- `cursor`（Cursor CLI `agent`）：`acp`（`agent acp`） / `stream-json` / `oneshot-json`
+- `kiro`（AWS Kiro CLI `kiro-cli`）：`acp`（`kiro-cli acp`） / `headless`（`kiro-cli chat --no-interactive`）
+
+## 原生 Windows 兼容与 Terminal 透传模式（v1.2.0）
+
+- **原生 Windows 支持**：`src/platform.js` 自动兼容 Windows `.cmd` / `.bat` 全局 CLI 包装脚本（`shell: true` + `windowsHide: true` + 参数安全转义），`src/sandbox.js` 改为大小写不敏感匹配环境变量并放行 `Path` / `SystemRoot` / `ComSpec` / `USERPROFILE` / `APPDATA` / `LOCALAPPDATA`；`atlas-workshop/scripts/start-host-pi-runner.ps1` 提供 PowerShell 一键启动脚本。
+- **Terminal 透传模式（`protocol: "terminal"`）**：全部 12 个 Agent 均可在 `/pi/admin-ui` 切换为 `terminal` 模式——Linux/macOS 零依赖复用 Python 3 `pty` 伪终端，Windows 走原生 stdio 管道；配套独立终端页面 `GET /pi/terminal/:room/:nodeId` 与原始按键写入接口 `POST /pi/admin/sessions/:room/:nodeId/terminal-input`（支持 `Ctrl+C`、`y` 确认等原始输入）。

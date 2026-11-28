@@ -13,15 +13,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { StrictLfJsonlDecoder, encodeJsonlFrame } from './jsonlFramer.js';
+import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 
-export const STREAM_JSON_BACKENDS = new Set(['agy', 'codebuddy', 'qoder']);
+export const STREAM_JSON_BACKENDS = new Set(['agy', 'claude', 'codebuddy', 'qoder', 'cursor']);
 
 function resolveCliSpawn(binPath, args) {
-  const isJsScript = /\.(?:m?js|cjs)$/i.test(String(binPath));
-  return {
-    cmd: isJsScript ? process.execPath : binPath,
-    args: isJsScript ? [binPath, ...args] : args,
-  };
+  return resolveCrossPlatformSpawn(binPath, args);
 }
 
 export function extractToolFilePath(params) {
@@ -132,6 +129,36 @@ function buildOneShotArgs(backend, opts) {
     const zArgs = ['--prompt', String(message), '--json'];
     if (Array.isArray(extraArgs) && extraArgs.length > 0) zArgs.push(...extraArgs);
     return zArgs;
+  } else if (backend === 'claude') {
+    if (conversationId) args.push('--resume', String(conversationId));
+    if (model) args.push('--model', String(model));
+    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
+    else if (permissionMode) args.push('--permission-mode', String(permissionMode));
+    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
+  } else if (backend === 'cursor') {
+    if (model) args.push('--model', String(model));
+  } else if (backend === 'codex') {
+    const cArgs = ['exec', '--json'];
+    if (model) cArgs.push('--model', String(model));
+    if (dangerouslySkipPermissions) cArgs.push('--dangerously-bypass-approvals-and-sandbox');
+    cArgs.push(String(message));
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) cArgs.push(...extraArgs);
+    return cArgs;
+  } else if (backend === 'opencode') {
+    const oArgs = ['run', '--format', 'json'];
+    if (model) oArgs.push('--model', String(model));
+    if (dangerouslySkipPermissions) oArgs.push('--auto');
+    oArgs.push(String(message));
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) oArgs.push(...extraArgs);
+    return oArgs;
+  } else if (backend === 'muse') {
+    const mArgs = ['exec', String(message)];
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) mArgs.push(...extraArgs);
+    return mArgs;
+  } else if (backend === 'kiro') {
+    const kArgs = ['chat', '--no-interactive', String(message)];
+    if (Array.isArray(extraArgs) && extraArgs.length > 0) kArgs.push(...extraArgs);
+    return kArgs;
   } else if (backend === 'dsh') {
     const dArgs = ['--profile', 'headless', String(message)];
     if (Array.isArray(extraArgs) && extraArgs.length > 0) dArgs.push(...extraArgs);
@@ -167,6 +194,22 @@ function buildStreamArgs(backend, opts) {
     if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
     if (sandbox) args.push('--sandbox');
     if (printTimeout) args.push('--print-timeout', printTimeout);
+    return args;
+  }
+
+  if (backend === 'claude') {
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose'];
+    if (conversationId) args.push('--resume', conversationId);
+    if (model) args.push('--model', model);
+    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
+    else if (permissionMode) args.push('--permission-mode', permissionMode);
+    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
+    return args;
+  }
+
+  if (backend === 'cursor') {
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+    if (model) args.push('--model', model);
     return args;
   }
 
@@ -319,6 +362,8 @@ export function runStreamJsonOnce({
       child = spawn(spec.cmd, spec.args, {
         cwd,
         env,
+        shell: spec.shell,
+        windowsHide: spec.windowsHide,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
@@ -480,6 +525,8 @@ export class StreamJsonCliProcess {
     const child = spawn(spec.cmd, spec.args, {
       cwd: this.cwd,
       env: this.env,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
@@ -858,7 +905,7 @@ export class StreamJsonCliProcess {
       const hadActive = Boolean(this.child && this.busy);
       if (this.child) {
         try {
-          this.child.kill('SIGINT');
+          this.safeKillChild(child, 'SIGINT');
         } catch {
           // ignore
         }
@@ -931,7 +978,7 @@ export class StreamJsonCliProcess {
 
       const killTimer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          safeKillChild(child, 'SIGKILL');
         } catch {
           // ignore
         }
@@ -945,7 +992,7 @@ export class StreamJsonCliProcess {
         // ignore
       }
       try {
-        child.kill('SIGTERM');
+        safeKillChild(child, 'SIGTERM');
       } catch {
         // ignore
       }

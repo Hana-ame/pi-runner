@@ -31,8 +31,10 @@ import {
   saveStreamSessionId,
 } from './streamJsonBridge.js';
 import { JsonRpcStdioProcess } from './acpBridge.js';
-import { createBackendManager, isValidProtocol } from './backendRegistry.js';
+import { BACKEND_IDS, createBackendManager, isValidProtocol } from './backendRegistry.js';
 import { renderAdminDashboardHtml } from './adminUi.js';
+import { TerminalPassthroughProcess } from './terminalBridge.js';
+import { renderTerminalHtml } from './terminalUi.js';
 import { renderSingleSessionHtml } from './sessionUi.js';
 import { renderStandaloneEditorHtml } from './editorUi.js';
 import {
@@ -145,7 +147,7 @@ export function createPiRunnerServer(config, deps = {}) {
     probeAgyBinary: deps.probeAgyBinary,
     probeCliBinary: deps.probeCliBinary,
   });
-  const SUPPORTED_BACKENDS = new Set(['pi', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh']);
+  const SUPPORTED_BACKENDS = new Set(BACKEND_IDS);
   function normalizeBackend(raw, fallback = null) {
     if (!raw) return fallback;
     const norm = String(raw).trim().toLowerCase();
@@ -491,6 +493,20 @@ export function createPiRunnerServer(config, deps = {}) {
         onEvent: handleSessionEvent,
         onExit: handleSessionExit,
       });
+    } else if (protocol === 'terminal') {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(sessionDir, { recursive: true });
+      state.isolated = 'direct';
+      proc = new TerminalPassthroughProcess({
+        backend,
+        binPath: effectiveBin,
+        cwd: workspaceDir,
+        env: buildHostCliChildEnv(process.env, workspaceDir, config.allowEnvKeys, opts.runtimeLlmOverride || null, opts.inheritHostHome !== false),
+        usePty: opts.usePty !== false,
+        isolated: 'direct',
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
     } else {
       // `oneshot-json` or `headless`
       fs.mkdirSync(workspaceDir, { recursive: true });
@@ -758,7 +774,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
-          version: '1.0.0',
+          version: '1.2.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           defaultBackend: backendManager.getDefaultBackend(),
           piPath: config.piPath,
@@ -784,6 +800,25 @@ export function createPiRunnerServer(config, deps = {}) {
     // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
     if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
       const html = renderAdminDashboardHtml();
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
+    }
+
+    // ── Standalone Web Terminal Passthrough Page (`/pi/terminal/:room/:nodeId`) ──
+    const termMatch = pathname.match(/^\/pi\/terminal\/(.+)\/([^/]+)\/?$/);
+    if (method === 'GET' && termMatch) {
+      const room = sanitizeIdentifier(termMatch[1], true);
+      const nodeId = sanitizeIdentifier(termMatch[2], false);
+      if (!room || !nodeId) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
+      }
+      const html = renderTerminalHtml({ room, nodeId });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1025,26 +1060,19 @@ export function createPiRunnerServer(config, deps = {}) {
           pathname === '/pi/admin/agy/run'
             ? 'agy'
             : normalizeBackend(body.backend, config.defaultBackend === 'pi' ? 'agy' : config.defaultBackend);
-        if (!STREAM_JSON_BACKENDS.has(targetBackend)) {
+        if (targetBackend === 'pi') {
           return sendJson(
             res,
             400,
-            {
-              ok: false,
-              error: `One-shot /pi/admin/run supports stream-json CLIs (agy, codebuddy, qoder). For '${targetBackend}', use /pi/admin/sessions/:room/:nodeId/prompt.`,
-            },
+            { ok: false, error: 'For pi backend, use /pi/admin/sessions/:room/:nodeId/prompt or /pi/public/:room/:nodeId/run.' },
             config.corsOrigin
           );
         }
-
-        const binMap = { agy: config.agyPath, codebuddy: config.codebuddyPath, qoder: config.qoderPath };
-        const modelMap = { agy: config.agyModel, codebuddy: config.codebuddyModel, qoder: config.qoderModel };
-        const skipMap = {
-          agy: config.agyDangerouslySkipPermissions,
-          codebuddy: config.codebuddyDangerouslySkipPermissions,
-          qoder: config.qoderYolo,
-        };
-        const permMap = { agy: '', codebuddy: config.codebuddyPermissionMode, qoder: config.qoderPermissionMode };
+        const bCfg = backendManager.getBackendConfig(targetBackend) || {};
+        const binMap = { [targetBackend]: bCfg.binPath || targetBackend };
+        const modelMap = { [targetBackend]: bCfg.model || '' };
+        const skipMap = { [targetBackend]: Boolean(bCfg.autoApprove) };
+        const permMap = { [targetBackend]: bCfg.permissionMode || '' };
 
         const savedConvId = !body.newSession && sessionDir ? loadSavedStreamSessionId(sessionDir, targetBackend) : '';
         const conversationId =
@@ -1148,7 +1176,7 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       const adminMatch = pathname.match(
-        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset)$/
+        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input)$/
       );
       if (!adminMatch) {
         return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
@@ -1226,7 +1254,10 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       if (method === 'GET' && action === 'stream') {
-        const resSession = getOrCreateAdminSession(room, nodeId);
+        const resSession = getOrCreateAdminSession(room, nodeId, {
+          backend: urlObj.searchParams.get('backend') || '',
+          protocol: urlObj.searchParams.get('protocol') || '',
+        });
         if (!resSession.ok) {
           return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
         }
@@ -1501,6 +1532,29 @@ export function createPiRunnerServer(config, deps = {}) {
               );
             }
             return sendJson(res, 200, { ok: true, results }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'terminal-input') {
+          const resSession = getOrCreateAdminSession(room, nodeId, {
+            backend: typeof body.backend === 'string' ? body.backend : '',
+            protocol: 'terminal',
+          });
+          if (!resSession.ok) {
+            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+          }
+          const rawData = typeof body.data === 'string' ? body.data : '';
+          if (!rawData) {
+            return sendJson(res, 400, { ok: false, error: 'Missing `data` string for terminal-input' }, config.corsOrigin);
+          }
+          try {
+            if (typeof resSession.session.proc?.writeRaw !== 'function') {
+              return sendJson(res, 409, { ok: false, error: 'Active session is not running in terminal passthrough mode' }, config.corsOrigin);
+            }
+            resSession.session.proc.writeRaw(rawData);
+            return sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(rawData, 'utf8') }, config.corsOrigin);
           } catch (err) {
             return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
           }

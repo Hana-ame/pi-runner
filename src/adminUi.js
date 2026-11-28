@@ -115,7 +115,7 @@ export function renderAdminDashboardHtml() {
     <div class="row" style="flex:0 1 auto; align-items:center; gap:10px;">
       <span style="font-size:13px;font-weight:600;">默认 Agent 后端：</span>
       <select id="defaultBackendSelect" style="min-width:180px;"></select>
-      <button id="btnSaveAll">保存全部配置</button>
+      <button id="btnSaveAll">保存全部配置</button><label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;margin-left:8px;"><input type="checkbox" id="chkInstalledOnly" /> 仅看已安装</label>
     </div>
     <div class="card-sub" id="statusLine">请先输入 PI_ADMIN_KEY 连接管理接口（仅存于浏览器 sessionStorage）。</div>
   </div>
@@ -208,8 +208,10 @@ export function renderAdminDashboardHtml() {
     // Cards grid
     const grid = $('backendsGrid');
     grid.innerHTML = '';
+    const installedOnly = $("chkInstalledOnly")?.checked;
     for (const id of ids) {
       const b = state.backends[id];
+      if (installedOnly && !b.installed) continue;
       const card = document.createElement('div');
       card.className = 'card';
       card.dataset.id = id;
@@ -346,7 +348,8 @@ export function renderAdminDashboardHtml() {
           + '<td>' + (s.turnCount || 0) + '</td>'
           + '<td>'
             + '<a class="link" target="_blank" href="/pi/ui/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">会话页 ↗</a> · '
-            + '<a class="link" target="_blank" href="/pi/editor/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">编辑器 ↗</a>'
+            + '<a class="link" target="_blank" href="/pi/editor/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">编辑器 ↗</a> · '
+            + '<a class="link" target="_blank" href="/pi/terminal/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">终端 ↗</a>'
           + '</td>'
         + '</tr>'
       ).join('');
@@ -405,6 +408,7 @@ export function renderAdminDashboardHtml() {
   });
   $('btnProbe').addEventListener('click', () => loadBackends(true));
   $('btnSaveAll').addEventListener('click', saveAll);
+  $('chkInstalledOnly').addEventListener('change', renderAll);
   $('btnRefreshSessions').addEventListener('click', loadSessions);
   $('testBackend').addEventListener('change', syncTestProtocols);
   $('btnRunTest').addEventListener('click', runQuickTest);

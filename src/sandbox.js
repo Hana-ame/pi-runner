@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { IS_WINDOWS, resolveCrossPlatformSpawn } from './platform.js';
 
 const SENSITIVE_ENV_DENY = new Set([
   'PI_ADMIN_KEY',
@@ -34,6 +35,16 @@ const SENSITIVE_ENV_DENY = new Set([
 
 const BASE_SAFE_ENV_KEYS = [
   'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'WINDIR',
+  'TEMP',
+  'TMP',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'PROGRAMDATA',
+  'OS',
   'LANG',
   'LC_ALL',
   'TERM',
@@ -62,6 +73,7 @@ const ALLOWED_LLM_KEY_ENV_NAMES = new Set([
 let cachedBwrapAvailable = null;
 
 export function isBwrapAvailable(bwrapPath = 'bwrap') {
+  if (IS_WINDOWS) return false;
   if (cachedBwrapAvailable !== null) return cachedBwrapAvailable;
   try {
     const res = spawnSync(bwrapPath, ['--version'], { stdio: 'ignore', timeout: 2000 });
@@ -77,9 +89,12 @@ export function isBwrapAvailable(bwrapPath = 'bwrap') {
  */
 export function probePiBinary(piPath = 'pi') {
   try {
-    const res = spawnSync(piPath, ['--version'], {
+    const spec = resolveCrossPlatformSpawn(piPath, ['--version']);
+    const res = spawnSync(spec.cmd, spec.args, {
       encoding: 'utf8',
       timeout: 3000,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (res.error && res.error.code === 'ENOENT') {
@@ -121,8 +136,10 @@ export function probePiBinary(piPath = 'pi') {
  */
 export function probeAgyBinary(agyPath = 'agy') {
   try {
-    const isJsScript = /\.(?:m?js|cjs)$/i.test(String(agyPath));
-    const res = spawnSync(isJsScript ? process.execPath : agyPath, isJsScript ? [agyPath, '--version'] : ['--version'], {
+    const spec = resolveCrossPlatformSpawn(agyPath, ['--version']);
+    const res = spawnSync(spec.cmd, spec.args, {
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -160,12 +177,14 @@ export function probeAgyBinary(agyPath = 'agy') {
  */
 export function probeCliBinary(name, binPath, installHint = '') {
   try {
-    const isJsScript = /\.(?:m?js|cjs)$/i.test(String(binPath));
-    const res = spawnSync(
-      isJsScript ? process.execPath : binPath,
-      isJsScript ? [binPath, '--version'] : ['--version'],
-      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'] }
-    );
+    const spec = resolveCrossPlatformSpawn(binPath, ['--version']);
+    const res = spawnSync(spec.cmd, spec.args, {
+      encoding: 'utf8',
+      timeout: 3000,
+      shell: spec.shell,
+      windowsHide: spec.windowsHide,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     if (res.error && res.error.code === 'ENOENT') {
       return {
         installed: false,
@@ -207,15 +226,14 @@ export function buildHostCliChildEnv(hostEnv, workspaceDir, extraAllowKeys = [],
       'CODEBUDDY_API_KEY',
       'ZAI_API_KEY',
       'ZHIPU_API_KEY',
-      'DEEPSEEK_BASE_URL',
+      'DEEPSEEK_BASE_URL', 'ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'CURSOR_API_KEY', 'META_API_KEY', 'AWS_PROFILE', 'AWS_REGION',
     ],
     runtimeLlmOverride
   );
   if (inheritHostHome) {
-    if (hostEnv?.HOME) env.HOME = hostEnv.HOME;
-    if (hostEnv?.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = hostEnv.XDG_CONFIG_HOME;
-    if (hostEnv?.XDG_CACHE_HOME) env.XDG_CACHE_HOME = hostEnv.XDG_CACHE_HOME;
-    if (hostEnv?.DBUS_SESSION_BUS_ADDRESS) env.DBUS_SESSION_BUS_ADDRESS = hostEnv.DBUS_SESSION_BUS_ADDRESS;
+    for (const key of ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH']) {
+      if (hostEnv?.[key]) env[key] = hostEnv[key];
+    }
   }
   return env;
 }
@@ -245,12 +263,14 @@ export function buildSanitizedChildEnv(
   runtimeLlmOverride = null
 ) {
   const out = {};
-  const allowSet = new Set([...BASE_SAFE_ENV_KEYS, ...extraAllowKeys]);
+  const allowSetUpper = new Set([...BASE_SAFE_ENV_KEYS, ...extraAllowKeys].map((x) => String(x).toUpperCase()));
+  const denySetUpper = new Set(Array.from(SENSITIVE_ENV_DENY).map((x) => x.toUpperCase()));
 
   for (const [k, v] of Object.entries(hostEnv || {})) {
     if (v === undefined) continue;
-    if (SENSITIVE_ENV_DENY.has(k)) continue;
-    if (allowSet.has(k) || k.startsWith('PI_LLM_') || k.startsWith('PI_PROVIDER_')) {
+    const ku = k.toUpperCase();
+    if (denySetUpper.has(ku)) continue;
+    if (allowSetUpper.has(ku) || ku.startsWith('PI_LLM_') || ku.startsWith('PI_PROVIDER_')) {
       out[k] = v;
     }
   }
