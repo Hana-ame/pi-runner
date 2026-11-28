@@ -69,7 +69,7 @@ export function listWorkspaceFiles(workspaceRoot, relPath = '') {
     if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
-  return { ok: true, path: relPath || '.', entries: entries.slice(0, 400) };
+  return { ok: true, path: relPath || '.', workspaceDir: path.resolve(workspaceRoot), entries: entries.slice(0, 400) };
 }
 
 export function readWorkspaceFilePreview(workspaceRoot, relPath) {
@@ -104,6 +104,7 @@ export function readWorkspaceFilePreview(workspaceRoot, relPath) {
     return {
       ok: true,
       path: relPath,
+      absPath: target,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       etag: sha256Hex(buf),
@@ -330,4 +331,25 @@ export function listHostPiSessions(piAgentDir) {
   walk(sessionsRoot);
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return { ok: true, sessionsRoot, sessions: found.slice(0, 100) };
+}
+
+
+/**
+ * Reads the committed Git HEAD version of a file for Monaco DiffEditor original model.
+ */
+export function readGitHeadFile(workspaceRoot, relPath) {
+  if (!relPath || typeof relPath !== 'string') {
+    return { ok: false, status: 400, error: 'Missing `path` query parameter' };
+  }
+  const target = resolveSafeWorkspacePath(workspaceRoot, relPath);
+  if (!target) {
+    return { ok: false, status: 403, error: 'Path escapes workspace root' };
+  }
+  const root = path.resolve(workspaceRoot);
+  const gitRel = path.relative(root, target).replace(/\\/g, '/');
+  const res = runGit(root, ['show', `HEAD:${gitRel}`]);
+  if (!res.ok) {
+    return { ok: true, existsInHead: false, path: relPath, content: '' };
+  }
+  return { ok: true, existsInHead: true, path: relPath, content: res.stdout };
 }

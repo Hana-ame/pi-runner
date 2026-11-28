@@ -56,6 +56,8 @@ export function loadConfig(env = process.env) {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
     frameAncestors: String(env.PI_FRAME_ANCESTORS || "'self'").trim(),
+    monacoBaseUrl: String(env.PI_MONACO_BASE_URL || 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs').trim().replace(/\/+$/, ''),
+    vscodeRemoteHost: String(env.PI_VSCODE_SSH_HOST || '').trim(),
     publicRateLimitPerMin: parsePositiveInt(env.PI_PUBLIC_RATE_LIMIT_PER_MIN, 15, 1, 600),
     publicTimeoutMs: parsePositiveInt(env.PI_PUBLIC_TIMEOUT_MS, 180_000, 5_000, 1_800_000),
     maxPublicRuns: parsePositiveInt(env.PI_MAX_PUBLIC_RUNS, 100, 5, 1000),

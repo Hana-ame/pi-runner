@@ -27,6 +27,7 @@ import {
   inspectWorkspaceGit,
   listHostPiSessions,
   listWorkspaceFiles,
+  readGitHeadFile,
   readWorkspaceFilePreview,
   runWorkspaceCommand,
   writeWorkspaceFile,
@@ -630,7 +631,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
-          version: '0.6.0',
+          version: '0.7.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           piPath: config.piPath,
           piInstalled: piCheck.installed,
@@ -655,7 +656,7 @@ export function createPiRunnerServer(config, deps = {}) {
       if (!room || !nodeId) {
         return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
       }
-      const html = renderStandaloneEditorHtml({ room, nodeId });
+      const html = renderStandaloneEditorHtml({ room, nodeId, monacoBaseUrl: config.monacoBaseUrl, vscodeRemoteHost: config.vscodeRemoteHost });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -781,7 +782,7 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       const adminMatch = pathname.match(
-        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset)$/
+        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset)$/
       );
       if (!adminMatch) {
         return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
@@ -797,7 +798,7 @@ export function createPiRunnerServer(config, deps = {}) {
       const key = getSessionKey(room, nodeId);
 
       // Workspace file browser, optimistic-locked editor CRUD, Git diff, and bounded exec
-      if (action === 'files' || action === 'file' || action === 'file/create' || action === 'git' || action === 'exec') {
+      if (action === 'files' || action === 'file' || action === 'file/base' || action === 'file/create' || action === 'git' || action === 'exec') {
         const existing = adminSessions.get(key);
         const workspaceDir = existing ? existing.workspaceDir : getAdminWorkspaceDir(room, nodeId);
         if (method === 'GET' && action === 'files') {
@@ -808,6 +809,11 @@ export function createPiRunnerServer(config, deps = {}) {
         if (method === 'GET' && action === 'file') {
           const relPath = urlObj.searchParams.get('path') || '';
           const r = readWorkspaceFilePreview(workspaceDir, relPath);
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'GET' && action === 'file/base') {
+          const relPath = urlObj.searchParams.get('path') || '';
+          const r = readGitHeadFile(workspaceDir, relPath);
           return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
         }
         if (method === 'PUT' && action === 'file') {

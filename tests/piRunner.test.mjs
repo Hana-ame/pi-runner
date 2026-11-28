@@ -617,9 +617,9 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
     assert.equal(edResp.status, 200);
     assert.match(edResp.headers.get('content-type') || '', /text\/html/);
     const edHtml = await edResp.text();
-    assert.match(edHtml, /Workspace Editor & Diff/);
-    assert.match(edHtml, /highlightCode/);
-    assert.match(edHtml, /modeSplitBtn/);
+    assert.match(edHtml, /Workspace Editor/);
+    assert.match(edHtml, /monaco-editor/);
+    assert.match(edHtml, /vscode:\/\//);
     assert.equal(edHtml.includes('v050-admin-key'), false);
 
     // 2. Create, read, update with ETag, trigger 409 conflict, force save, delete
