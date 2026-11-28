@@ -20,6 +20,7 @@ let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  console.log(`[pi-runner] admin console: http://${config.host}:${config.port}/pi/admin-ui`);
   console.log(`[pi-runner] received ${signal}, shutting down gracefully...`);
   await closeAll();
   process.exit(0);

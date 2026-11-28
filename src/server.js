@@ -1016,7 +1016,7 @@ export function createPiRunnerServer(config, deps = {}) {
         }
       }
 
-      // List active admin sessions for Management Console
+      // List active admin sessions (unified for Canvas & Management Console)
       if (method === 'GET' && pathname === '/pi/admin/sessions') {
         const list = Array.from(adminSessions.values()).map((s) => ({
           room: s.room,
@@ -1024,7 +1024,10 @@ export function createPiRunnerServer(config, deps = {}) {
           backend: s.backend,
           protocol: s.protocol,
           status: s.status,
+          isolated: s.isolated,
           turnCount: s.turnCount,
+          atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
+          pendingUiCount: s.pendingUiRequests.size,
           lastActivityAt: s.lastActivityAt,
           modifiedFiles: Array.from(s.modifiedFiles),
         }));
@@ -1150,19 +1153,6 @@ export function createPiRunnerServer(config, deps = {}) {
         );
       }
 
-      if (method === 'GET' && pathname === '/pi/admin/sessions') {
-        const list = Array.from(adminSessions.values()).map((s) => ({
-          room: s.room,
-          nodeId: s.nodeId,
-          status: s.status,
-          isolated: s.isolated,
-          turnCount: s.turnCount,
-          atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
-          pendingUiCount: s.pendingUiRequests.size,
-          lastActivityAt: s.lastActivityAt,
-        }));
-        return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
-      }
 
       // Global multiplexed SSE stream across ALL admin sessions with Last-Event-ID / afterSeq replay
       if (method === 'GET' && pathname === '/pi/admin/events/stream') {
