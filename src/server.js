@@ -1,0 +1,1215 @@
+/**
+ * @file src/server.js
+ * @description HTTP + SSE bridge server for pi-runner (v0.4.0) with strict Guest/Admin separation,
+ * workspace file/Git inspection, host ~/.pi/agent/sessions discovery, Last-Event-ID resume,
+ * multiplexed global SSE stream, and standalone single-session Harness HTML UI.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { createRateLimiter, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
+import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
+import {
+  buildPiSpawnSpec,
+  hasWorkspaceMcpConfig,
+  probePiBinary,
+  removeWorkspaceMcpConfig,
+  writeWorkspaceMcpConfig,
+} from './sandbox.js';
+import { PiRpcProcess } from './rpcBridge.js';
+import { renderSingleSessionHtml } from './sessionUi.js';
+import { renderStandaloneEditorHtml } from './editorUi.js';
+import {
+  createWorkspaceEntry,
+  deleteWorkspaceFile,
+  inspectWorkspaceGit,
+  listHostPiSessions,
+  listWorkspaceFiles,
+  readWorkspaceFilePreview,
+  runWorkspaceCommand,
+  writeWorkspaceFile,
+} from './workspaceTools.js';
+
+function sendJson(res, status, payload, corsOrigin = '*') {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': corsOrigin,
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON request body'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeSseEvent(res, eventName, data, seqId = null) {
+  if (res.writableEnded || res.destroyed) return;
+  const idPrefix = seqId !== null && seqId !== undefined ? `id: ${seqId}\n` : '';
+  res.write(`${idPrefix}event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+export function extractTextDelta(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
+    return typeof ev.assistantMessageEvent.delta === 'string' ? ev.assistantMessageEvent.delta : '';
+  }
+  if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+    return ev.delta;
+  }
+  return '';
+}
+
+export function extractThinkingDelta(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'thinking_delta') {
+    return typeof ev.assistantMessageEvent.delta === 'string' ? ev.assistantMessageEvent.delta : '';
+  }
+  if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
+    return ev.delta;
+  }
+  return '';
+}
+
+function normalizeStopCondition(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { maxTurns: 0, stopRegex: '', maxDurationMs: 0, autoApproveUi: true };
+  }
+  const maxTurns =
+    Number.isFinite(Number(raw.maxTurns)) && Number(raw.maxTurns) > 0
+      ? Math.min(200, Math.floor(Number(raw.maxTurns)))
+      : 0;
+  const maxDurationMs =
+    Number.isFinite(Number(raw.maxDurationMs)) && Number(raw.maxDurationMs) > 0
+      ? Math.min(3_600_000, Math.floor(Number(raw.maxDurationMs)))
+      : 0;
+  const stopRegex = typeof raw.stopRegex === 'string' ? raw.stopRegex.trim().slice(0, 200) : '';
+  const autoApproveUi = raw.autoApproveUi !== false;
+  return { maxTurns, stopRegex, maxDurationMs, autoApproveUi };
+}
+
+function parseAfterSeq(req, urlObj) {
+  const hdr = req.headers['last-event-id'];
+  const q = urlObj.searchParams.get('afterSeq');
+  const raw = q !== null ? q : typeof hdr === 'string' ? hdr : '';
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
+export function createPiRunnerServer(config, deps = {}) {
+  const fetcher = deps.fetcher || fetch;
+  const spawnSpecBuilder = deps.buildSpawnSpec || buildPiSpawnSpec;
+  const piProbeFn = deps.probePiBinary || probePiBinary;
+  const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
+
+  fs.mkdirSync(config.sessionsDir, { recursive: true });
+  fs.mkdirSync(config.workspacesDir, { recursive: true });
+
+  /** @type {Map<string, any>} */
+  const publicRuns = new Map();
+  /** @type {Map<string, any>} */
+  const adminSessions = new Map();
+  /** @type {Set<http.ServerResponse>} */
+  const globalMuxSubscribers = new Set();
+
+  const startedAt = Date.now();
+  let globalSeq = 0;
+
+  function getSessionKey(room, nodeId) {
+    return `${room}::${nodeId}`;
+  }
+
+  function getSessionDir(room, nodeId) {
+    if (config.useHostSessions) {
+      return config.sessionsDir;
+    }
+    const safeRoom = room.replace(/\//g, '__');
+    return path.join(config.sessionsDir, safeRoom, nodeId);
+  }
+
+  function getAdminWorkspaceDir(room, nodeId) {
+    const safeRoom = room.replace(/\//g, '__');
+    return path.join(config.workspacesDir, 'admin', safeRoom, nodeId);
+  }
+
+  function evictFinishedPublicRuns() {
+    if (publicRuns.size < config.maxPublicRuns) return true;
+    for (const [k, run] of publicRuns.entries()) {
+      if (run.status !== 'running') {
+        publicRuns.delete(k);
+        if (publicRuns.size < config.maxPublicRuns) return true;
+      }
+    }
+    return publicRuns.size < config.maxPublicRuns;
+  }
+
+  function broadcastSse(subscribers, eventName, data, seqId = null) {
+    for (const res of Array.from(subscribers)) {
+      if (res.writableEnded || res.destroyed) {
+        subscribers.delete(res);
+        continue;
+      }
+      writeSseEvent(res, eventName, data, seqId);
+    }
+  }
+
+  function pushSessionEvent(state, eventName, payload) {
+    const seq = ++state.eventSeq;
+    const envelope = { seq, eventName, payload };
+    state.events.push(envelope);
+    if (state.events.length > 300) state.events.shift();
+    broadcastSse(state.subscribers, eventName, payload, seq);
+    if (globalMuxSubscribers.size > 0) {
+      const mSeq = ++globalSeq;
+      broadcastSse(
+        globalMuxSubscribers,
+        'mux_event',
+        { room: state.room, nodeId: state.nodeId, seq, eventName, payload },
+        mSeq
+      );
+    }
+  }
+
+  function clearSessionStopTimer(state) {
+    if (state.stopTimer) {
+      clearTimeout(state.stopTimer);
+      state.stopTimer = null;
+    }
+  }
+
+  function triggerStopCondition(state, reason) {
+    if (state.stopTriggered || state.status !== 'running') return;
+    state.stopTriggered = true;
+    state.lastStopReason = reason;
+    clearSessionStopTimer(state);
+    pushSessionEvent(state, 'pi_event', {
+      type: 'stop_condition_triggered',
+      reason,
+      turnCount: state.turnCount,
+    });
+    if (state.proc && !state.proc.closed) {
+      void state.proc
+        .sendCommand({ type: 'abort' }, 8_000)
+        .catch(() => {})
+        .finally(() => {
+          state.status = 'idle';
+        });
+    } else {
+      state.status = 'idle';
+    }
+  }
+
+  function buildReferenceContext(referenceSessions) {
+    if (!Array.isArray(referenceSessions) || referenceSessions.length === 0) return '';
+    const blocks = [];
+    for (const ref of referenceSessions.slice(0, 5)) {
+      if (!ref || typeof ref !== 'object') continue;
+      const r = sanitizeIdentifier(String(ref.room || ''), true);
+      const n = sanitizeIdentifier(String(ref.nodeId || ''), false);
+      if (!r || !n) continue;
+      const s = adminSessions.get(getSessionKey(r, n));
+      if (!s) continue;
+      const snippet = String(s.outputText || '').trim().slice(-2000);
+      if (snippet) {
+        blocks.push(`[Referenced Session ${r}/${n} (${s.status})]\n${snippet}`);
+      }
+    }
+    return blocks.length > 0 ? `${blocks.join('\n\n')}\n\n---\n\n` : '';
+  }
+
+  function getOrCreateAdminSession(room, nodeId, opts = {}) {
+    const key = getSessionKey(room, nodeId);
+    let session = adminSessions.get(key);
+    if (session && session.proc && !session.proc.closed) {
+      return { ok: true, session };
+    }
+
+    if (adminSessions.size >= config.maxAdminSessions && !session) {
+      let lruKey = null;
+      let lruTime = Infinity;
+      for (const [k, s] of adminSessions.entries()) {
+        if (s.status !== 'running' && s.lastActivityAt < lruTime) {
+          lruTime = s.lastActivityAt;
+          lruKey = k;
+        }
+      }
+      if (!lruKey) {
+        return {
+          ok: false,
+          status: 429,
+          error: `Max active admin sessions (${config.maxAdminSessions}) reached; abort or reset an active session first`,
+        };
+      }
+      const old = adminSessions.get(lruKey);
+      clearSessionStopTimer(old);
+      void old?.proc?.shutdown(1000);
+      adminSessions.delete(lruKey);
+    }
+
+    const sessionDir = getSessionDir(room, nodeId);
+    const workspaceDir = opts.workdir ? path.resolve(opts.workdir) : getAdminWorkspaceDir(room, nodeId);
+    const subscribers = session ? session.subscribers : new Set();
+
+    const state = {
+      key,
+      room,
+      nodeId,
+      sessionDir,
+      workspaceDir,
+      status: 'idle',
+      outputText: '',
+      thinkingText: '',
+      turnCount: 0,
+      eventSeq: 0,
+      stopCondition: normalizeStopCondition(opts.stopCondition),
+      stopTriggered: false,
+      lastStopReason: '',
+      stopTimer: null,
+      modifiedFiles: new Set(),
+      pendingUiRequests: new Map(),
+      events: [],
+      subscribers,
+      lastActivityAt: Date.now(),
+      isolated: 'direct',
+      proc: null,
+    };
+
+    const spec = spawnSpecBuilder({
+      config,
+      mode: 'admin',
+      workspaceDir,
+      sessionDir,
+      sessionName: `${room}/${nodeId}`,
+      provider: opts.provider || '',
+      model: opts.model || '',
+      toolProfile: opts.toolProfile || 'full',
+      runtimeLlmOverride: opts.runtimeLlmOverride || null,
+      inheritHostHome: opts.inheritHostHome !== false,
+    });
+    state.isolated = spec.isolated;
+
+    const proc = new PiRpcProcess({
+      ...spec,
+      onEvent: (ev) => {
+        state.lastActivityAt = Date.now();
+        const delta = extractTextDelta(ev);
+        if (delta) state.outputText += delta;
+        const tDelta = extractThinkingDelta(ev);
+        if (tDelta) state.thinkingText += tDelta;
+
+        if (ev?.type === 'turn_end') {
+          state.turnCount += 1;
+        }
+        if (ev?.type === 'tool_execution_start' || ev?.type === 'tool_execution_end') {
+          const tName = String(ev.toolName || ev.name || '').toLowerCase();
+          if (tName === 'write' || tName === 'edit' || tName === 'str_replace_editor') {
+            const p = ev.args?.path || ev.input?.path || ev.path || '';
+            if (typeof p === 'string' && p.trim()) {
+              state.modifiedFiles.add(p.trim());
+            }
+            if (ev.type === 'tool_execution_end') {
+              pushSessionEvent(state, 'pi_event', {
+                type: 'workspace_files_changed',
+                files: Array.from(state.modifiedFiles),
+                lastFile: typeof p === 'string' ? p.trim() : '',
+              });
+            }
+          }
+        }
+
+        if (ev?.type === 'extension_ui_request' && ev.id) {
+          if (state.stopCondition.autoApproveUi && ev.method === 'confirm') {
+            try {
+              proc.sendUiResponse({ id: ev.id, confirmed: true });
+              pushSessionEvent(state, 'pi_event', {
+                type: 'auto_approved_ui',
+                id: ev.id,
+                title: ev.title || '',
+                message: ev.message || '',
+              });
+            } catch {
+              state.pendingUiRequests.set(ev.id, ev);
+            }
+          } else {
+            state.pendingUiRequests.set(ev.id, ev);
+          }
+        }
+
+        if (ev?.type === 'agent_settled') {
+          state.status = 'idle';
+          clearSessionStopTimer(state);
+        }
+
+        pushSessionEvent(state, 'pi_event', ev);
+
+        if (state.status === 'running' && !state.stopTriggered) {
+          if (state.stopCondition.maxTurns > 0 && state.turnCount >= state.stopCondition.maxTurns) {
+            triggerStopCondition(state, `Reached maxTurns (${state.stopCondition.maxTurns})`);
+          } else if (state.stopCondition.stopRegex && delta) {
+            try {
+              const re = new RegExp(state.stopCondition.stopRegex);
+              if (re.test(state.outputText)) {
+                triggerStopCondition(state, `Matched stopRegex /${state.stopCondition.stopRegex}/`);
+              }
+            } catch {
+              // ignore invalid regex
+            }
+          }
+        }
+      },
+      onExit: (info) => {
+        clearSessionStopTimer(state);
+        state.status = 'exited';
+        state.pendingUiRequests.clear();
+        pushSessionEvent(state, 'session_exit', info);
+      },
+    });
+    proc.start();
+    state.proc = proc;
+    adminSessions.set(key, state);
+    return { ok: true, session: state };
+  }
+
+  async function handlePublicRun(req, res, room, nodeId) {
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    const rate = publicRateCheck(`${clientIp}:${room}:${nodeId}`);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      return sendJson(res, 429, { ok: false, error: 'Rate limit exceeded for public agent invocation' }, config.corsOrigin);
+    }
+
+    if (!evictFinishedPublicRuns()) {
+      return sendJson(
+        res,
+        429,
+        { ok: false, error: `Public runner pool full (${config.maxPublicRuns} active runs)` },
+        config.corsOrigin
+      );
+    }
+
+    let body;
+    try {
+      body = await readJsonBody(req, config.maxBodyBytes);
+    } catch (err) {
+      return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin);
+    }
+
+    const policyRes = await fetchAuthoritativeNodePolicy({
+      atlasBaseUrl: config.atlasBaseUrl,
+      atlasAgentApiKey: config.atlasAgentApiKey,
+      room,
+      nodeId,
+      fetcher,
+    });
+    if (!policyRes.ok) {
+      return sendJson(res, policyRes.status, { ok: false, error: policyRes.error }, config.corsOrigin);
+    }
+
+    const promptRes = validateAndBuildPublicPrompt(policyRes.policy, body.inputs);
+    if (!promptRes.ok) {
+      return sendJson(res, promptRes.status, { ok: false, error: promptRes.error }, config.corsOrigin);
+    }
+
+    const runId = `pub-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const workspaceDir = path.join(config.workspacesDir, 'public', runId);
+
+    const run = {
+      runId,
+      mode: 'public',
+      room,
+      nodeId,
+      status: 'running',
+      outputText: '',
+      error: '',
+      eventSeq: 0,
+      events: [],
+      subscribers: new Set(),
+      createdAt: Date.now(),
+      finishedAt: null,
+      isolated: 'direct',
+      proc: null,
+    };
+    publicRuns.set(runId, run);
+
+    const finishRun = (status, errMsg = '') => {
+      if (run.finishedAt) return;
+      run.status = status;
+      if (errMsg) run.error = errMsg;
+      run.finishedAt = Date.now();
+      clearTimeout(runTimeout);
+      broadcastSse(
+        run.subscribers,
+        'done',
+        { runId, status: run.status, outputText: run.outputText, error: run.error },
+        ++run.eventSeq
+      );
+      for (const sub of Array.from(run.subscribers)) {
+        try {
+          sub.end();
+        } catch {
+          // ignore
+        }
+      }
+      run.subscribers.clear();
+      void run.proc?.shutdown(1500).finally(() => {
+        fs.rm(workspaceDir, { recursive: true, force: true }, () => {});
+      });
+    };
+
+    const runTimeout = setTimeout(() => {
+      finishRun('timeout', `Public run exceeded timeout (${config.publicTimeoutMs}ms)`);
+    }, config.publicTimeoutMs);
+    runTimeout.unref?.();
+
+    let spec;
+    try {
+      spec = spawnSpecBuilder({
+        config,
+        mode: 'public',
+        workspaceDir,
+        provider: policyRes.policy.provider,
+        model: policyRes.policy.model,
+        toolProfile: policyRes.policy.toolProfile,
+      });
+    } catch (err) {
+      finishRun('failed', err instanceof Error ? err.message : String(err));
+      return sendJson(res, 500, { ok: false, error: run.error }, config.corsOrigin);
+    }
+    run.isolated = spec.isolated;
+
+    const proc = new PiRpcProcess({
+      ...spec,
+      onEvent: (ev) => {
+        const delta = extractTextDelta(ev);
+        if (delta) run.outputText += delta;
+        const seq = ++run.eventSeq;
+        run.events.push({ seq, eventName: 'pi_event', payload: ev });
+        if (run.events.length > 300) run.events.shift();
+        broadcastSse(run.subscribers, 'pi_event', ev, seq);
+        if (ev?.type === 'agent_settled') {
+          finishRun('completed');
+        } else if (ev?.type === 'runner_error') {
+          finishRun('failed', ev.error || 'pi process error');
+        }
+      },
+      onExit: (info) => {
+        if (!run.finishedAt) {
+          finishRun(
+            info.code === 0 ? 'completed' : 'failed',
+            info.code === 0 ? '' : info.stderr || `Exited with code ${info.code}`
+          );
+        }
+      },
+    });
+    run.proc = proc;
+    proc.start();
+
+    proc
+      .sendCommand({ type: 'prompt', message: promptRes.prompt }, config.publicTimeoutMs)
+      .then((resp) => {
+        if (resp?.data?.disposition === 'handled') {
+          finishRun('completed');
+        }
+      })
+      .catch((err) => {
+        finishRun('failed', err instanceof Error ? err.message : String(err));
+      });
+
+    return sendJson(
+      res,
+      202,
+      {
+        ok: true,
+        runId,
+        mode: 'public',
+        room,
+        nodeId,
+        isolated: run.isolated,
+        allowedInputPorts: policyRes.policy.allowedInputPorts,
+        streamUrl: `/pi/runs/${runId}/stream`,
+      },
+      config.corsOrigin
+    );
+  }
+
+  function handleSseStream(req, res, subscribers, initialEnvelopes, afterSeq = 0, alreadyFinishedPayload = null) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': config.corsOrigin,
+    });
+    res.write(': connected\n\n');
+
+    for (const env of initialEnvelopes) {
+      if (env.seq > afterSeq) {
+        writeSseEvent(res, env.eventName, env.payload, env.seq);
+      }
+    }
+
+    if (alreadyFinishedPayload) {
+      writeSseEvent(res, 'done', alreadyFinishedPayload);
+      res.end();
+      return;
+    }
+
+    subscribers.add(res);
+    const keepAlive = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(keepAlive);
+        subscribers.delete(res);
+        return;
+      }
+      res.write(': keepalive\n\n');
+    }, 15_000);
+    keepAlive.unref?.();
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      subscribers.delete(res);
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    // Optional Host header allowlist (inspired by agegr/pi-web PI_WEB_ALLOWED_HOSTS)
+    if (Array.isArray(config.allowedHosts) && config.allowedHosts.length > 0) {
+      const reqHost = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+      if (reqHost && !['127.0.0.1', 'localhost', '::1'].includes(reqHost) && !config.allowedHosts.includes(reqHost)) {
+        return sendJson(res, 403, { ok: false, error: `Host '${reqHost}' is not in PI_ALLOWED_HOSTS` }, config.corsOrigin);
+      }
+    }
+
+    const method = req.method || 'GET';
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': config.corsOrigin,
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      });
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+
+    // ── Health endpoint ─────────────────────────────────────────────────
+    if (method === 'GET' && (pathname === '/pi/health' || pathname === '/health')) {
+      const piCheck = piProbeFn(config.piPath);
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          service: 'pi-runner',
+          version: '0.5.0',
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          piPath: config.piPath,
+          piInstalled: piCheck.installed,
+          piVersion: piCheck.version,
+          piInstallHint: piCheck.installHint,
+          elyfnInstallPath: config.elyfnInstallPath,
+          useHostSessions: config.useHostSessions,
+          sandboxMode: config.sandboxMode,
+          adminAuthConfigured: Boolean(config.adminKey),
+          activePublicRuns: Array.from(publicRuns.values()).filter((r) => r.status === 'running').length,
+          activeAdminSessions: adminSessions.size,
+        },
+        config.corsOrigin
+      );
+    }
+
+    // ── Standalone Browser File Editor & Git Diff Site (separate path/site) ──
+    const editorMatch = pathname.match(/^\/pi\/editor\/(.+)\/([^/]+)\/?$/);
+    if (method === 'GET' && editorMatch) {
+      const room = sanitizeIdentifier(editorMatch[1], true);
+      const nodeId = sanitizeIdentifier(editorMatch[2], false);
+      if (!room || !nodeId) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
+      }
+      const html = renderStandaloneEditorHtml({ room, nodeId });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
+    }
+
+    // ── Single-Session Harness HTML UI (zero embedded secrets) ──────────
+    const uiMatch = pathname.match(/^\/pi\/(?:ui|session)\/(.+)\/([^/]+)\/?$/);
+    if (method === 'GET' && uiMatch) {
+      const room = sanitizeIdentifier(uiMatch[1], true);
+      const nodeId = sanitizeIdentifier(uiMatch[2], false);
+      if (!room || !nodeId) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
+      }
+      const html = renderSingleSessionHtml({ room, nodeId });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
+    }
+
+    // ── Guest / Public Restricted Mode ──────────────────────────────────
+    const pubRunMatch = pathname.match(/^\/pi\/public\/(.+)\/([^/]+)\/run$/);
+    if (method === 'POST' && pubRunMatch) {
+      const room = sanitizeIdentifier(pubRunMatch[1], true);
+      const nodeId = sanitizeIdentifier(pubRunMatch[2], false);
+      if (!room || !nodeId) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
+      }
+      return handlePublicRun(req, res, room, nodeId);
+    }
+
+    const runStreamMatch = pathname.match(/^\/pi\/runs\/([a-zA-Z0-9_-]+)\/stream$/);
+    if (method === 'GET' && runStreamMatch) {
+      const run = publicRuns.get(runStreamMatch[1]);
+      if (!run) {
+        return sendJson(res, 404, { ok: false, error: 'Run not found' }, config.corsOrigin);
+      }
+      const afterSeq = parseAfterSeq(req, urlObj);
+      return handleSseStream(
+        req,
+        res,
+        run.subscribers,
+        run.events,
+        afterSeq,
+        run.finishedAt
+          ? { runId: run.runId, status: run.status, outputText: run.outputText, error: run.error }
+          : null
+      );
+    }
+
+    const runStatusMatch = pathname.match(/^\/pi\/runs\/([a-zA-Z0-9_-]+)$/);
+    if (method === 'GET' && runStatusMatch) {
+      const run = publicRuns.get(runStatusMatch[1]);
+      if (!run) {
+        return sendJson(res, 404, { ok: false, error: 'Run not found' }, config.corsOrigin);
+      }
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          runId: run.runId,
+          mode: run.mode,
+          room: run.room,
+          nodeId: run.nodeId,
+          status: run.status,
+          isolated: run.isolated,
+          outputText: run.outputText,
+          error: run.error,
+          createdAt: run.createdAt,
+          finishedAt: run.finishedAt,
+        },
+        config.corsOrigin
+      );
+    }
+
+    // ── High-Privilege Admin Mode (strict PI_ADMIN_KEY auth) ────────────
+    if (pathname.startsWith('/pi/admin/')) {
+      if (!config.adminKey) {
+        return sendJson(
+          res,
+          403,
+          { ok: false, error: 'PI_ADMIN_KEY is not configured on server (separated from AGENT_API_KEY)' },
+          config.corsOrigin
+        );
+      }
+      if (!isAuthorizedAdmin(req, config.adminKey)) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized: invalid or missing X-Pi-Admin-Key' }, config.corsOrigin);
+      }
+
+      if (method === 'GET' && pathname === '/pi/admin/sessions') {
+        const list = Array.from(adminSessions.values()).map((s) => ({
+          room: s.room,
+          nodeId: s.nodeId,
+          status: s.status,
+          isolated: s.isolated,
+          turnCount: s.turnCount,
+          atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
+          pendingUiCount: s.pendingUiRequests.size,
+          lastActivityAt: s.lastActivityAt,
+        }));
+        return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
+      }
+
+      // Global multiplexed SSE stream across ALL admin sessions (avoids HTTP/1.1 6-connection wall)
+      if (method === 'GET' && pathname === '/pi/admin/events/stream') {
+        return handleSseStream(req, res, globalMuxSubscribers, [], 0, null);
+      }
+
+      // Discover native host `~/.pi/agent/sessions/**/*.jsonl` files
+      if (method === 'GET' && pathname === '/pi/admin/host-sessions') {
+        return sendJson(res, 200, listHostPiSessions(config.piCodingAgentDir), config.corsOrigin);
+      }
+
+      const adminMatch = pathname.match(
+        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset)$/
+      );
+      if (!adminMatch) {
+        return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
+      }
+
+      const room = sanitizeIdentifier(adminMatch[1], true);
+      const nodeId = sanitizeIdentifier(adminMatch[2], false);
+      const action = adminMatch[3];
+      if (!room || !nodeId) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
+      }
+
+      const key = getSessionKey(room, nodeId);
+
+      // Workspace file browser, optimistic-locked editor CRUD, Git diff, and bounded exec
+      if (action === 'files' || action === 'file' || action === 'file/create' || action === 'git' || action === 'exec') {
+        const existing = adminSessions.get(key);
+        const workspaceDir = existing ? existing.workspaceDir : getAdminWorkspaceDir(room, nodeId);
+        if (method === 'GET' && action === 'files') {
+          const relPath = urlObj.searchParams.get('path') || '';
+          const r = listWorkspaceFiles(workspaceDir, relPath);
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'GET' && action === 'file') {
+          const relPath = urlObj.searchParams.get('path') || '';
+          const r = readWorkspaceFilePreview(workspaceDir, relPath);
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'PUT' && action === 'file') {
+          let body;
+          try { body = await readJsonBody(req, Math.max(config.maxBodyBytes, 2 * 1024 * 1024)); }
+          catch (err) { return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin); }
+          const r = writeWorkspaceFile(workspaceDir, body.path, body.content, {
+            expectedEtag: typeof body.expectedEtag === 'string' ? body.expectedEtag : '',
+            force: body.force === true,
+          });
+          if (r.ok && existing) {
+            existing.modifiedFiles.add(body.path);
+            pushSessionEvent(existing, 'pi_event', {
+              type: 'workspace_files_changed',
+              files: Array.from(existing.modifiedFiles),
+              lastFile: body.path,
+            });
+          }
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'POST' && action === 'file/create') {
+          let body;
+          try { body = await readJsonBody(req, config.maxBodyBytes); }
+          catch (err) { return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin); }
+          const r = createWorkspaceEntry(workspaceDir, body.path, body.kind || 'file', body.content || '');
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'DELETE' && action === 'file') {
+          const relPath = urlObj.searchParams.get('path') || '';
+          const r = deleteWorkspaceFile(workspaceDir, relPath);
+          return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
+        }
+        if (method === 'GET' && action === 'git') {
+          const fileFilter = urlObj.searchParams.get('file') || '';
+          return sendJson(res, 200, inspectWorkspaceGit(workspaceDir, fileFilter), config.corsOrigin);
+        }
+        if (method === 'POST' && action === 'exec') {
+          let body;
+          try { body = await readJsonBody(req, config.maxBodyBytes); }
+          catch (err) { return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin); }
+          const r = runWorkspaceCommand(workspaceDir, body.command, body.timeoutMs);
+          return sendJson(res, r.status || 200, r, config.corsOrigin);
+        }
+      }
+
+      if (method === 'GET' && action === 'stream') {
+        const resSession = getOrCreateAdminSession(room, nodeId);
+        if (!resSession.ok) {
+          return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+        }
+        const afterSeq = parseAfterSeq(req, urlObj);
+        return handleSseStream(req, res, resSession.session.subscribers, resSession.session.events, afterSeq);
+      }
+
+      if (method === 'GET' && action === 'state') {
+        const session = adminSessions.get(key);
+        const workspaceDir = session ? session.workspaceDir : getAdminWorkspaceDir(room, nodeId);
+        const atlasMcpInjected = hasWorkspaceMcpConfig(workspaceDir);
+        if (!session || !session.proc || session.proc.closed) {
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              active: false,
+              room,
+              nodeId,
+              workspaceDir,
+              sessionDir: getSessionDir(room, nodeId),
+              atlasMcpInjected,
+            },
+            config.corsOrigin
+          );
+        }
+        try {
+          const rpcResp = await session.proc.sendCommand({ type: 'get_state' }, 10_000);
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              active: true,
+              room,
+              nodeId,
+              workspaceDir: session.workspaceDir,
+              status: session.status,
+              isolated: session.isolated,
+              turnCount: session.turnCount,
+              lastEventSeq: session.eventSeq,
+              stopCondition: session.stopCondition,
+              lastStopReason: session.lastStopReason,
+              atlasMcpInjected,
+              modifiedFiles: Array.from(session.modifiedFiles),
+              pendingUiRequests: Array.from(session.pendingUiRequests.values()),
+              state: rpcResp.data ?? rpcResp,
+            },
+            config.corsOrigin
+          );
+        } catch (err) {
+          return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+        }
+      }
+
+      if (method === 'GET' && (action === 'messages' || action === 'stats' || action === 'tree' || action === 'models')) {
+        const resSession = getOrCreateAdminSession(room, nodeId);
+        if (!resSession.ok) {
+          return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+        }
+        const rpcType =
+          action === 'messages'
+            ? 'get_messages'
+            : action === 'stats'
+              ? 'get_session_stats'
+              : action === 'tree'
+                ? 'get_tree'
+                : 'get_available_models';
+        try {
+          const rpcResp = await resSession.session.proc.sendCommand({ type: rpcType }, 15_000);
+          return sendJson(res, 200, { ok: true, data: rpcResp.data ?? rpcResp }, config.corsOrigin);
+        } catch (err) {
+          return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+        }
+      }
+
+      if (method === 'POST') {
+        let body;
+        try {
+          body = await readJsonBody(req, config.maxBodyBytes);
+        } catch (err) {
+          return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin);
+        }
+
+        if (action === 'mcp') {
+          const existing = adminSessions.get(key);
+          const workspaceDir = body.workdir
+            ? path.resolve(String(body.workdir))
+            : existing
+              ? existing.workspaceDir
+              : getAdminWorkspaceDir(room, nodeId);
+          fs.mkdirSync(workspaceDir, { recursive: true });
+
+          const enable = body.enable !== false;
+          let mcpPath = '';
+          if (enable) {
+            mcpPath = writeWorkspaceMcpConfig(workspaceDir, config);
+          } else {
+            removeWorkspaceMcpConfig(workspaceDir);
+          }
+
+          let restarted = false;
+          if (body.restart !== false && existing?.proc && !existing.proc.closed) {
+            clearSessionStopTimer(existing);
+            await existing.proc.shutdown(2000);
+            adminSessions.delete(key);
+            restarted = true;
+          }
+
+          return sendJson(
+            res,
+            200,
+            { ok: true, room, nodeId, atlasMcpInjected: enable, mcpPath, restarted },
+            config.corsOrigin
+          );
+        }
+
+        if (action === 'prompt') {
+          const rawMsg = String(body.message ?? '').trim();
+          if (!rawMsg) {
+            return sendJson(res, 400, { ok: false, error: 'Missing non-empty `message`' }, config.corsOrigin);
+          }
+          const refPrefix = buildReferenceContext(body.referenceSessions);
+          const message = refPrefix ? `${refPrefix}${rawMsg}` : rawMsg;
+
+          const stopCondition = normalizeStopCondition(body.stopCondition);
+          const runtimeLlmOverride =
+            typeof body.llmApiKey === 'string' && body.llmApiKey.trim()
+              ? {
+                  apiKey: body.llmApiKey.trim(),
+                  apiKeyEnv: typeof body.llmApiKeyEnv === 'string' ? body.llmApiKeyEnv : 'DEEPSEEK_API_KEY',
+                }
+              : null;
+
+          const resSession = getOrCreateAdminSession(room, nodeId, {
+            provider: typeof body.provider === 'string' ? body.provider : '',
+            model: typeof body.model === 'string' ? body.model : '',
+            workdir: typeof body.workdir === 'string' ? body.workdir : '',
+            toolProfile: typeof body.toolProfile === 'string' ? body.toolProfile : 'full',
+            stopCondition,
+            runtimeLlmOverride,
+          });
+          if (!resSession.ok) {
+            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+          }
+          const session = resSession.session;
+          session.stopCondition = stopCondition;
+          session.stopTriggered = false;
+          session.lastStopReason = '';
+          session.turnCount = 0;
+          session.outputText = '';
+          session.thinkingText = '';
+          session.status = 'running';
+
+          clearSessionStopTimer(session);
+          if (stopCondition.maxDurationMs > 0) {
+            session.stopTimer = setTimeout(() => {
+              triggerStopCondition(session, `Reached maxDurationMs (${stopCondition.maxDurationMs}ms)`);
+            }, stopCondition.maxDurationMs);
+            session.stopTimer.unref?.();
+          }
+
+          try {
+            const rpcResp = await session.proc.sendCommand({ type: 'prompt', message }, 30_000);
+            if (rpcResp?.data?.disposition === 'handled') {
+              session.status = 'idle';
+              clearSessionStopTimer(session);
+            }
+            return sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                room,
+                nodeId,
+                status: session.status,
+                stopCondition: session.stopCondition,
+                atlasMcpInjected: hasWorkspaceMcpConfig(session.workspaceDir),
+                response: rpcResp,
+              },
+              config.corsOrigin
+            );
+          } catch (err) {
+            session.status = 'idle';
+            clearSessionStopTimer(session);
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'steer' || action === 'follow-up') {
+          const session = adminSessions.get(key);
+          if (!session || !session.proc || session.proc.closed) {
+            return sendJson(res, 409, { ok: false, error: `No active admin session for ${action}` }, config.corsOrigin);
+          }
+          const message = String(body.message ?? '').trim();
+          if (!message) {
+            return sendJson(res, 400, { ok: false, error: 'Missing non-empty `message`' }, config.corsOrigin);
+          }
+          const rpcType = action === 'steer' ? 'steer' : 'follow_up';
+          try {
+            const rpcResp = await session.proc.sendCommand({ type: rpcType, message }, 15_000);
+            return sendJson(res, 200, { ok: true, response: rpcResp }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'compact' || action === 'fork' || action === 'rename' || action === 'export') {
+          const resSession = getOrCreateAdminSession(room, nodeId);
+          if (!resSession.ok) {
+            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+          }
+          let cmd;
+          if (action === 'compact') {
+            cmd = { type: 'compact' };
+            if (typeof body.instructions === 'string' && body.instructions.trim()) {
+              cmd.customInstructions = body.instructions.trim();
+            }
+          } else if (action === 'fork') {
+            cmd = { type: 'fork' };
+            if (typeof body.entryId === 'string' && body.entryId.trim()) {
+              cmd.entryId = body.entryId.trim();
+            }
+          } else if (action === 'rename') {
+            const name = String(body.name || '').trim();
+            if (!name) return sendJson(res, 400, { ok: false, error: 'Missing `name`' }, config.corsOrigin);
+            cmd = { type: 'set_session_name', name };
+          } else {
+            cmd = { type: 'export_html' };
+          }
+          try {
+            const rpcResp = await resSession.session.proc.sendCommand(cmd, action === 'compact' ? 60_000 : 15_000);
+            return sendJson(res, 200, { ok: true, response: rpcResp }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'model') {
+          const resSession = getOrCreateAdminSession(room, nodeId);
+          if (!resSession.ok) {
+            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+          }
+          const results = {};
+          try {
+            if (typeof body.provider === 'string' && typeof body.modelId === 'string' && body.provider.trim() && body.modelId.trim()) {
+              results.model = await resSession.session.proc.sendCommand(
+                { type: 'set_model', provider: body.provider.trim(), modelId: body.modelId.trim() },
+                15_000
+              );
+            }
+            if (typeof body.thinkingLevel === 'string' && body.thinkingLevel.trim()) {
+              results.thinkingLevel = await resSession.session.proc.sendCommand(
+                { type: 'set_thinking_level', level: body.thinkingLevel.trim() },
+                15_000
+              );
+            }
+            return sendJson(res, 200, { ok: true, results }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'abort') {
+          const session = adminSessions.get(key);
+          if (!session || !session.proc || session.proc.closed) {
+            return sendJson(res, 200, { ok: true, aborted: false, reason: 'Session not active' }, config.corsOrigin);
+          }
+          clearSessionStopTimer(session);
+          try {
+            const rpcResp = await session.proc.sendCommand({ type: 'abort' }, 10_000);
+            session.status = 'idle';
+            return sendJson(res, 200, { ok: true, aborted: true, response: rpcResp }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'ui-response') {
+          const session = adminSessions.get(key);
+          if (!session || !session.proc || session.proc.closed) {
+            return sendJson(res, 409, { ok: false, error: 'No active admin session' }, config.corsOrigin);
+          }
+          const reqId = String(body.id ?? '').trim();
+          if (!reqId) {
+            return sendJson(res, 400, { ok: false, error: 'Missing `id` for extension_ui_response' }, config.corsOrigin);
+          }
+          try {
+            session.proc.sendUiResponse(body);
+            session.pendingUiRequests.delete(reqId);
+            return sendJson(res, 200, { ok: true, id: reqId }, config.corsOrigin);
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
+          }
+        }
+
+        if (action === 'reset') {
+          const session = adminSessions.get(key);
+          if (session) {
+            clearSessionStopTimer(session);
+            if (session.proc) {
+              await session.proc.shutdown(2000);
+            }
+            adminSessions.delete(key);
+          }
+          if (body.clearHistory === true && !config.useHostSessions) {
+            fs.rmSync(getSessionDir(room, nodeId), { recursive: true, force: true });
+          }
+          return sendJson(
+            res,
+            200,
+            { ok: true, room, nodeId, clearedHistory: body.clearHistory === true && !config.useHostSessions },
+            config.corsOrigin
+          );
+        }
+      }
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'Not found' }, config.corsOrigin);
+  });
+
+  const idleTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [k, s] of adminSessions.entries()) {
+      if (s.status !== 'running' && s.subscribers.size === 0 && now - s.lastActivityAt > config.adminIdleMs) {
+        clearSessionStopTimer(s);
+        void s.proc?.shutdown(2000);
+        adminSessions.delete(k);
+      }
+    }
+  }, 60_000);
+  idleTimer.unref?.();
+
+  async function closeAll() {
+    clearInterval(idleTimer);
+    for (const sub of Array.from(globalMuxSubscribers)) {
+      try {
+        sub.end();
+      } catch {
+        // ignore
+      }
+    }
+    globalMuxSubscribers.clear();
+    const stops = [];
+    for (const run of publicRuns.values()) {
+      if (run.proc) stops.push(run.proc.shutdown(1500));
+    }
+    for (const sess of adminSessions.values()) {
+      clearSessionStopTimer(sess);
+      if (sess.proc) stops.push(sess.proc.shutdown(1500));
+    }
+    await Promise.allSettled(stops);
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  return { server, closeAll };
+}

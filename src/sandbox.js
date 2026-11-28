@@ -1,0 +1,328 @@
+/**
+ * @file src/sandbox.js
+ * @description Process launcher, host `pi` binary detector, guest tool allowlist, and manual Atlas MCP config manager.
+ *
+ * Security invariants:
+ * - Admin mode (`mode === 'admin'`) is intentionally high-privilege (unrestricted tools/workdir by default;
+ *   admins may optionally attach stop conditions, tool profiles, or runtime LLM API keys).
+ * - Guest / Public Restricted mode (`mode === 'public'`) is strictly restricted:
+ *   - Tool profile is clamped to an explicit allowlist (`none` or `readonly`); never falls through to `bash`/`write`.
+ *   - Always runs in an ephemeral isolated workspace with `--no-session`.
+ *   - Strips Atlas/Workshop admin secrets & GitHub tokens from child env.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const SENSITIVE_ENV_DENY = new Set([
+  'PI_ADMIN_KEY',
+  'AGENT_API_KEY',
+  'ATLAS_AGENT_API_KEY',
+  'BLUEPRINT_SAVE_KEY',
+  'ELYFN_ADMIN_KEY',
+  'ELYFN_EXEC_KEY',
+  'GIT_GATEWAY_ADMIN_TOKEN',
+  'ADMIN_TOKEN',
+  'AUTH_SESSION_SECRET',
+  'PROXY_API_KEY',
+  'PROXY_ACCESS_KEY',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_CONFIG_DIR',
+]);
+
+const BASE_SAFE_ENV_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'TZ',
+  'NODE_ENV',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'OPENROUTER_API_KEY',
+];
+
+const ALLOWED_LLM_KEY_ENV_NAMES = new Set([
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'OPENROUTER_API_KEY',
+]);
+
+let cachedBwrapAvailable = null;
+
+export function isBwrapAvailable(bwrapPath = 'bwrap') {
+  if (cachedBwrapAvailable !== null) return cachedBwrapAvailable;
+  try {
+    const res = spawnSync(bwrapPath, ['--version'], { stdio: 'ignore', timeout: 2000 });
+    cachedBwrapAvailable = res.status === 0;
+  } catch {
+    cachedBwrapAvailable = false;
+  }
+  return cachedBwrapAvailable;
+}
+
+/**
+ * Probes whether the host `pi` CLI binary is installed and executable.
+ */
+export function probePiBinary(piPath = 'pi') {
+  try {
+    const res = spawnSync(piPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error && res.error.code === 'ENOENT') {
+      return {
+        installed: false,
+        version: null,
+        path: piPath,
+        installHint:
+          '宿主机未检测到 pi CLI（@earendil-works/pi-coding-agent）。请单独安装或通过 elyfn 一键安装函数执行安装。',
+      };
+    }
+    const versionText = String(res.stdout || res.stderr || '').trim().split(/\r?\n/)[0] || null;
+    return {
+      installed: res.status === 0,
+      version: res.status === 0 ? versionText : null,
+      path: piPath,
+      installHint:
+        res.status === 0
+          ? ''
+          : '宿主机 pi CLI 执行异常，请检查 PI_PATH 或重新安装 @earendil-works/pi-coding-agent。',
+    };
+  } catch {
+    return {
+      installed: false,
+      version: null,
+      path: piPath,
+      installHint:
+        '宿主机未检测到 pi CLI（@earendil-works/pi-coding-agent）。请单独安装或通过 elyfn 一键安装函数执行安装。',
+    };
+  }
+}
+
+/**
+ * Strict guest/public tool profile allowlist.
+ * Never allows unknown values to fall through to unrestricted Pi tools (`bash`, `write`, `edit`).
+ */
+export function resolveGuestToolsArg(toolProfile) {
+  const normalized = String(toolProfile || 'readonly').trim().toLowerCase();
+  if (normalized === 'none') return '';
+  // Default and any unrecognized profile in guest mode is strictly clamped to readonly
+  return 'read,grep,find,ls';
+}
+
+export function buildSanitizedChildEnv(
+  hostEnv,
+  workspaceDir,
+  extraAllowKeys = [],
+  runtimeLlmOverride = null
+) {
+  const out = {};
+  const allowSet = new Set([...BASE_SAFE_ENV_KEYS, ...extraAllowKeys]);
+
+  for (const [k, v] of Object.entries(hostEnv || {})) {
+    if (v === undefined) continue;
+    if (SENSITIVE_ENV_DENY.has(k)) continue;
+    if (allowSet.has(k) || k.startsWith('PI_LLM_') || k.startsWith('PI_PROVIDER_')) {
+      out[k] = v;
+    }
+  }
+
+  // Optional per-session LLM API key supplied by Admin from Canvas (memory-only, never persisted)
+  if (
+    runtimeLlmOverride &&
+    typeof runtimeLlmOverride.apiKey === 'string' &&
+    runtimeLlmOverride.apiKey.trim()
+  ) {
+    const envName = String(runtimeLlmOverride.apiKeyEnv || 'DEEPSEEK_API_KEY').trim().toUpperCase();
+    if (ALLOWED_LLM_KEY_ENV_NAMES.has(envName)) {
+      out[envName] = runtimeLlmOverride.apiKey.trim();
+    }
+  }
+
+  // Isolate HOME inside the job workspace so guest `pi` never reads host ~/.config/gh or ~/.ssh
+  out.HOME = workspaceDir;
+  out.XDG_CONFIG_HOME = path.join(workspaceDir, '.config');
+  out.XDG_CACHE_HOME = path.join(workspaceDir, '.cache');
+  return out;
+}
+
+/**
+ * Manual Atlas MCP injection: writes `.pi/mcp.json` inside the session workspace.
+ * Passes ONLY `ATLAS_BASE_URL` and `ATLAS_AGENT_API_KEY` (never `PI_ADMIN_KEY`).
+ */
+export function getWorkspaceMcpConfigPath(workspaceDir) {
+  return path.join(workspaceDir, '.pi', 'mcp.json');
+}
+
+export function hasWorkspaceMcpConfig(workspaceDir) {
+  try {
+    const p = getWorkspaceMcpConfigPath(workspaceDir);
+    if (!fs.existsSync(p)) return false;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return Boolean(raw?.mcpServers?.atlas);
+  } catch {
+    return false;
+  }
+}
+
+export function writeWorkspaceMcpConfig(workspaceDir, config) {
+  const mcpPath = getWorkspaceMcpConfigPath(workspaceDir);
+  fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
+  let existing = {};
+  if (fs.existsSync(mcpPath)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) || {};
+    } catch {
+      existing = {};
+    }
+  }
+  const mcpServers = existing.mcpServers && typeof existing.mcpServers === 'object' ? { ...existing.mcpServers } : {};
+  const env = {
+    ATLAS_BASE_URL: config.atlasBaseUrl,
+  };
+  if (config.atlasAgentApiKey) {
+    env.AGENT_API_KEY = config.atlasAgentApiKey;
+  }
+  mcpServers.atlas = {
+    type: 'stdio',
+    command: config.atlasMcpCmd || 'node',
+    args: Array.isArray(config.atlasMcpArgs) ? config.atlasMcpArgs : [],
+    env,
+    description: 'Atlas Hybrid Canvas MCP server for inspecting and editing rooms/widgets/edges.',
+  };
+  const next = { ...existing, mcpServers };
+  fs.writeFileSync(mcpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return mcpPath;
+}
+
+export function removeWorkspaceMcpConfig(workspaceDir) {
+  const mcpPath = getWorkspaceMcpConfigPath(workspaceDir);
+  if (!fs.existsSync(mcpPath)) return false;
+  try {
+    const existing = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) || {};
+    if (existing.mcpServers && typeof existing.mcpServers === 'object') {
+      delete existing.mcpServers.atlas;
+      if (Object.keys(existing.mcpServers).length === 0) {
+        fs.rmSync(mcpPath, { force: true });
+      } else {
+        fs.writeFileSync(mcpPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+      }
+      return true;
+    }
+  } catch {
+    fs.rmSync(mcpPath, { force: true });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds the final `{ cmd, args, cwd, env, isolated }` spawn spec for `pi --mode rpc`.
+ */
+export function buildPiSpawnSpec({
+  config,
+  mode, // 'public' | 'admin'
+  workspaceDir,
+  sessionDir,
+  sessionName,
+  provider,
+  model,
+  toolProfile,
+  extraPiArgs = [],
+  runtimeLlmOverride = null,
+  inheritHostHome = false,
+}) {
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  if (sessionDir) fs.mkdirSync(sessionDir, { recursive: true });
+
+  const piArgs = ['--mode', 'rpc'];
+  if (mode === 'public') {
+    piArgs.push('--no-session');
+    // Strict guest allowlist: never fall through to unrestricted tools
+    piArgs.push('--tools', resolveGuestToolsArg(toolProfile));
+  } else {
+    if (sessionDir) piArgs.push('--session-dir', sessionDir);
+    if (sessionName) piArgs.push('--name', sessionName);
+    // Admin may optionally apply a toolProfile restriction, otherwise unrestricted
+    if (toolProfile === 'readonly') {
+      piArgs.push('--tools', 'read,grep,find,ls');
+    } else if (toolProfile === 'none') {
+      piArgs.push('--tools', '');
+    }
+  }
+
+  if (provider) piArgs.push('--provider', provider);
+  if (model) piArgs.push('--model', model);
+  if (extraPiArgs.length > 0) piArgs.push(...extraPiArgs);
+
+  let env;
+  if (mode === 'admin' && inheritHostHome) {
+    // Admin on host may intentionally reuse host ~/.pi auth/config while still stripping workshop admin secrets
+    env = buildSanitizedChildEnv(process.env, workspaceDir, config.allowEnvKeys, runtimeLlmOverride);
+    if (process.env.HOME) env.HOME = process.env.HOME;
+    if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+    if (process.env.XDG_CACHE_HOME) env.XDG_CACHE_HOME = process.env.XDG_CACHE_HOME;
+  } else {
+    env = buildSanitizedChildEnv(
+      process.env,
+      workspaceDir,
+      config.allowEnvKeys,
+      mode === 'admin' ? runtimeLlmOverride : null
+    );
+  }
+
+  // Only enforce bwrap isolation on guest mode or when explicitly requested
+  const bwrapAvailable = isBwrapAvailable(config.bwrapPath);
+  if (config.sandboxMode === 'bwrap' && mode === 'public' && !bwrapAvailable) {
+    throw new Error(`PI_SANDBOX_MODE=bwrap requires '${config.bwrapPath}' to be installed and runnable (fail-closed)`);
+  }
+
+  const useBwrap =
+    mode === 'public' &&
+    (config.sandboxMode === 'bwrap' || (config.sandboxMode === 'auto' && bwrapAvailable));
+
+  if (useBwrap && bwrapAvailable) {
+    const bwrapArgs = [
+      '--unshare-pid',
+      '--die-with-parent',
+      '--proc', '/proc',
+      '--dev', '/dev',
+      '--tmpfs', '/tmp',
+    ];
+    for (const roDir of ['/usr', '/bin', '/lib', '/lib64', '/etc']) {
+      if (fs.existsSync(roDir)) {
+        bwrapArgs.push('--ro-bind', roDir, roDir);
+      }
+    }
+    bwrapArgs.push('--bind', workspaceDir, '/workspace');
+    bwrapArgs.push('--chdir', '/workspace', '--setenv', 'HOME', '/workspace', '--', config.piPath, ...piArgs);
+    return {
+      cmd: config.bwrapPath,
+      args: bwrapArgs,
+      cwd: workspaceDir,
+      env: { ...env, HOME: '/workspace' },
+      isolated: 'bwrap',
+    };
+  }
+
+  return {
+    cmd: config.piPath,
+    args: piArgs,
+    cwd: workspaceDir,
+    env,
+    isolated: 'direct',
+  };
+}
