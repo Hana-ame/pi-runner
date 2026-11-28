@@ -630,7 +630,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
-          version: '0.5.1',
+          version: '0.6.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           piPath: config.piPath,
           piInstalled: piCheck.installed,
