@@ -32,10 +32,84 @@ export function isAuthorizedAdmin(req, configuredAdminKey) {
   return timingSafeSecretEqual(provided, configuredAdminKey);
 }
 
-export function getClientIp(req) {
-  return String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
-    .split(',')[0]
-    .trim();
+/**
+ * Resolve the trustworthy client IP for rate limiting and progressive lockout.
+ *
+ * SECURITY (XFF spoofing bypasses IP lockout + rate limiting):
+ * `X-Forwarded-For` is a client-appendable list. An attacker sending
+ * `X-Forwarded-For: 1.1.1.1` through our Nginx (`$proxy_add_x_forwarded_for`)
+ * produces `1.1.1.1, <real-ip>`. Reading index 0 therefore returns an
+ * attacker-controlled value, and rotating it per request fully bypasses both
+ * the progressive admin lockout and the public rate limiter.
+ *
+ * Trust order (most trustworthy first):
+ *   1. `X-Real-IP`  — Nginx overwrites this with `$remote_addr`, so the client
+ *      cannot influence it. This is the primary source in the shipped topology.
+ *   2. `X-Forwarded-For` rightmost N entries — when deployed behind N trusted
+ *      proxies (TRUST_PROXY_HOPS), the real client sits at `length - hops`.
+ *      Never trust index 0 unless hops >= list length.
+ *   3. `req.socket.remoteAddress` — direct connection, no proxy.
+ *
+ * @param {object} req Incoming HTTP request.
+ * @param {{ trustProxyHops?: number }} [opts]
+ *   Number of trusted reverse proxies in front of pi-runner.
+ *   `0` (default) means: trust `X-Real-IP` (set by our own Nginx) but never
+ *   guess from XFF; fall back to the socket address.
+ * @returns {string} Best-effort client IP, or 'unknown'.
+ */
+export function getClientIp(req, opts = {}) {
+  const trustProxyHops = Number.isInteger(opts.trustProxyHops) && opts.trustProxyHops >= 0
+    ? opts.trustProxyHops
+    : 0;
+
+  const headers = req?.headers || {};
+
+  // 1. X-Real-IP is written by Nginx ($remote_addr) and cannot be forged
+  //    through the proxy chain, unlike XFF which preserves client input.
+  const realIp = headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return normalizeIpCandidate(realIp.trim());
+  }
+
+  const xff = headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',').map((p) => p.trim()).filter(Boolean);
+    // Only trust an entry we know was appended by one of our own proxies:
+    // walk back `trustProxyHops` from the right. With hops=0 we refuse to
+    // guess from XFF at all (see fallback below).
+    if (parts.length > 0 && trustProxyHops > 0) {
+      const idx = Math.max(0, parts.length - trustProxyHops);
+      return normalizeIpCandidate(parts[idx]);
+    }
+    // hops == 0: XFF exists but nothing vouches for it. Do NOT use index 0.
+    // Fall through to the socket address, which the proxy layer controls.
+  }
+
+  const socketIp = req?.socket?.remoteAddress;
+  if (typeof socketIp === 'string' && socketIp.trim()) {
+    return normalizeIpCandidate(socketIp.trim());
+  }
+
+  return 'unknown';
+}
+
+/**
+ * Normalize an IP literal for use as a rate-limit / lockout map key.
+ * Strips the IPv4-mapped IPv6 prefix so `::ffff:1.2.3.4` and `1.2.3.4`
+ * share one bucket (otherwise a dual-stack client doubles its free attempts).
+ * Keeps anything unexpected as-is (never throws on malformed input).
+ * @param {string} raw
+ * @returns {string}
+ */
+function normalizeIpCandidate(raw) {
+  if (typeof raw !== 'string') return 'unknown';
+  const trimmed = raw.trim();
+  if (!trimmed) return 'unknown';
+  // Defensive: an IP key must not contain separators that could collide
+  // with compound keys like `${ip}:${room}:${node}`.
+  const safe = trimmed.replace(/[\s,;]/g, '');
+  if (!safe) return 'unknown';
+  return safe.startsWith('::ffff:') ? safe.slice(7) : safe;
 }
 
 /**

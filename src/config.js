@@ -149,6 +149,11 @@ export function loadConfig(env = process.env) {
     monacoBaseUrl: String(env.PI_MONACO_BASE_URL || 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs').trim().replace(/\/+$/, ''),
     vscodeRemoteHost: String(env.PI_VSCODE_SSH_HOST || '').trim(),
     publicRateLimitPerMin: parsePositiveInt(env.PI_PUBLIC_RATE_LIMIT_PER_MIN, 15, 1, 600),
+    // Number of trusted reverse proxies in front of pi-runner, used to resolve
+    // the real client IP from X-Forwarded-For. Default 0 = trust only the
+    // Nginx-overwritten X-Real-IP header (never XFF index 0, which clients can
+    // forge to bypass the progressive admin lockout and public rate limiter).
+    trustProxyHops: parsePositiveInt(env.PI_TRUST_PROXY_HOPS, 0, 0, 10),
     publicTimeoutMs: parsePositiveInt(env.PI_PUBLIC_TIMEOUT_MS, 180_000, 5_000, 1_800_000),
     maxPublicRuns: parsePositiveInt(env.PI_MAX_PUBLIC_RUNS, 100, 5, 1000),
     maxAdminSessions: parsePositiveInt(env.PI_MAX_ADMIN_SESSIONS, 16, 1, 128),

@@ -597,9 +597,10 @@ export function createPiRunnerServer(config, deps = {}) {
   }
 
   async function handlePublicRun(req, res, room, nodeId) {
-    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
-      .split(',')[0]
-      .trim();
+    // SECURITY: use the same trusted-IP resolution as the admin lockout.
+    // Reading XFF index 0 here let an attacker rotate the rate-limit key per
+    // request and bypass the public limiter entirely.
+    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops });
     const rate = publicRateCheck(`${clientIp}:${room}:${nodeId}`);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));

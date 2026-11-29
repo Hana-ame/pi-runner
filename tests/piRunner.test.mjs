@@ -702,6 +702,142 @@ test('v0.7.1: SMS-OTP-style progressive IP lockout on repeated failed admin auth
   assert.equal(guard.checkLocked('1.2.3.4', t0 + 71_000).locked, false);
 });
 
+test('SECURITY: X-Forwarded-For spoofing must not bypass the IP lockout', async () => {
+  const { getClientIp, createAuthFailureGuard } = await import('../src/auth.js');
+  const req = (headers, socketIp = '10.0.0.5') => ({ headers, socket: { remoteAddress: socketIp } });
+
+  // --- Trust order: X-Real-IP (Nginx $remote_addr) wins over forgeable XFF ---
+  assert.equal(
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' })),
+    '203.0.113.7',
+    'X-Real-IP must be the primary source'
+  );
+
+  // An attacker appends 1.1.1.1; Nginx appends the real peer after it.
+  // Old buggy code returned "1.1.1.1" (index 0) — attacker-controlled.
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '203.0.113.7' })),
+    '203.0.113.7',
+    'forged XFF leftmost entry must not win over X-Real-IP'
+  );
+
+  // With no vouched-for header (hops=0), refuse to guess from XFF at all
+  // and fall back to the socket address, which the proxy layer controls.
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' })),
+    '10.0.0.5',
+    'with trustProxyHops=0, unvouched XFF must not be trusted (fall back to socket)'
+  );
+
+  // --- trustProxyHops: walk back from the right, never index 0 ---
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }), { trustProxyHops: 1 }),
+    '203.0.113.7',
+    'hops=1 must take the rightmost entry'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 198.51.100.9' }), { trustProxyHops: 2 }),
+    '203.0.113.7',
+    'hops=2 must take the 2nd-from-right entry'
+  );
+
+  // --- IPv4-mapped IPv6 must share a bucket with plain IPv4 ---
+  assert.equal(
+    getClientIp(req({}, '::ffff:1.2.3.4')),
+    '1.2.3.4',
+    'IPv4-mapped IPv6 must be normalized so a dual-stack client cannot double its free attempts'
+  );
+
+  // --- Regression: the actual attack. Rotate XFF index 0 per attempt. ---
+  // Before the fix this produced 10 distinct keys => zero lockouts.
+  const guard = createAuthFailureGuard({ maxFreeAttempts: 3 });
+  let lockedCount = 0;
+  for (let i = 1; i <= 10; i += 1) {
+    const ip = getClientIp(
+      req({ 'x-forwarded-for': `1.1.1.${i}, 203.0.113.7`, 'x-real-ip': '203.0.113.7' })
+    );
+    const state = guard.checkLocked(ip);
+    if (!state.locked) guard.recordFailure(ip);
+    if (state.locked) lockedCount += 1;
+  }
+  assert.equal(
+    lockedCount,
+    6,
+    'forged XFF rotation must still hit the lockout (attempts 5..10 locked)'
+  );
+});
+
+
+test('SECURITY: workspace path resolution must reject symlink escapes', async () => {
+  const { resolveSafeWorkspacePath } = await import('../src/workspaceTools.js');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-escape-'));
+  const ws = path.join(base, 'workspace');
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(ws);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(ws, 'normal.txt'), 'ok');
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'SECRET');
+  fs.mkdirSync(path.join(ws, 'sub'));
+  fs.writeFileSync(path.join(ws, 'sub', 'inner.txt'), 'inner');
+  // Escapes: a file link and a directory link pointing outside the workspace.
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(ws, 'escape-file.txt'));
+  fs.symlinkSync(outside, path.join(ws, 'escape-dir'));
+  // Legitimate: a link that stays inside the workspace must still work.
+  fs.symlinkSync(path.join(ws, 'sub', 'inner.txt'), path.join(ws, 'internal-link.txt'));
+
+  const realWs = fs.realpathSync(ws);
+  try {
+    // --- Must still allow legitimate paths (no over-blocking) ---
+    assert.equal(resolveSafeWorkspacePath(ws, 'normal.txt'), path.join(realWs, 'normal.txt'));
+    assert.equal(resolveSafeWorkspacePath(ws, 'sub/inner.txt'), path.join(realWs, 'sub', 'inner.txt'));
+    assert.equal(resolveSafeWorkspacePath(ws, ''), realWs);
+    // New file whose final component does not exist yet must be creatable.
+    assert.equal(
+      resolveSafeWorkspacePath(ws, 'brand-new.txt'),
+      path.join(realWs, 'brand-new.txt')
+    );
+    assert.equal(
+      resolveSafeWorkspacePath(ws, 'newdir/deep/file.txt'),
+      path.join(realWs, 'newdir', 'deep', 'file.txt')
+    );
+    // Symlink that resolves INSIDE the workspace is fine.
+    assert.equal(
+      resolveSafeWorkspacePath(ws, 'internal-link.txt'),
+      fs.realpathSync(path.join(ws, 'sub', 'inner.txt'))
+    );
+
+    // --- Must block every escape ---
+    // Before the fix these all returned a path that read/write would follow
+    // straight out of the workspace (read secrets AND overwrite host files).
+    assert.equal(resolveSafeWorkspacePath(ws, 'escape-file.txt'), null, 'file symlink escape');
+    assert.equal(resolveSafeWorkspacePath(ws, 'escape-dir/secret.txt'), null, 'dir symlink escape');
+    assert.equal(resolveSafeWorkspacePath(ws, 'escape-dir'), null, 'symlink dir itself');
+    assert.equal(resolveSafeWorkspacePath(ws, '../outside/secret.txt'), null, 'lexical ../ escape');
+    assert.equal(resolveSafeWorkspacePath(ws, 'sub/../../outside/secret.txt'), null, 'nested ../ escape');
+    // A leading slash is downgraded to workspace-relative, never absolute.
+    assert.equal(
+      resolveSafeWorkspacePath(ws, '/etc/passwd'),
+      path.join(realWs, 'etc', 'passwd'),
+      'absolute input must be treated as workspace-relative'
+    );
+    // A root that does not exist yet is legitimate: the first `file/create`
+    // of a fresh session targets exactly such a path. It must resolve inside
+    // itself (canonical ancestor + re-appended tail), not be rejected.
+    assert.equal(
+      resolveSafeWorkspacePath(path.join(base, 'nope'), 'x'),
+      path.join(base, 'nope', 'x'),
+      'not-yet-created root must remain usable for the first file create'
+    );
+    // But it must still refuse to escape that not-yet-created root.
+    assert.equal(
+      resolveSafeWorkspacePath(path.join(base, 'nope'), '../outside/secret.txt'),
+      null,
+      'lexical escape must still be blocked when the root does not exist'
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test('v0.8.1: agy persistent stream-json driver (matching pi --mode rpc) + sync /pi/admin/agy/run', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-agy-'));

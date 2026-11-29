@@ -19,14 +19,86 @@ function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+/**
+ * Resolve a workspace-relative path, rejecting anything that escapes the
+ * workspace root — including via symbolic links.
+ *
+ * SECURITY (symlink traversal / workspace escape):
+ * A purely lexical `path.resolve` + prefix check is NOT sufficient. If the
+ * workspace contains a symlink (e.g. `innocent.txt -> /etc/shadow`, or a
+ * directory symlink to the host home), the resolved path still *looks* like
+ * it lives under the root, but fs.readFile/fs.writeFile follow the link and
+ * reach outside. Both read (secret disclosure) and write (host file
+ * overwrite) are possible, so we must compare canonical real paths.
+ *
+ * Strategy:
+ *  1. Lexical check first (cheap, rejects `../` traversal immediately).
+ *  2. Canonicalize the root with fs.realpathSync (if it exists).
+ *  3. Canonicalize the *deepest existing ancestor* of the target with
+ *     fs.realpathSync, then re-append the not-yet-existing tail. This keeps
+ *     the function usable for creating new files (whose final component does
+ *     not exist yet) while still resolving every real symlink on the way.
+ *  4. Re-check that the canonical target is inside the canonical root.
+ *
+ * @param {string} workspaceRoot Absolute workspace root.
+ * @param {string} [relPath] Workspace-relative path (may be empty).
+ * @returns {string|null} Safe absolute path, or null when it escapes.
+ */
 export function resolveSafeWorkspacePath(workspaceRoot, relPath = '') {
   const root = path.resolve(workspaceRoot);
   const cleaned = String(relPath || '').replace(/^\/+/, '');
   const resolved = path.resolve(root, cleaned);
+
+  // 1. Lexical guard: rejects `../` traversal before touching the filesystem.
   if (resolved !== root && !resolved.startsWith(root + path.sep)) {
     return null;
   }
-  return resolved;
+
+  // 2. Canonicalize the root. The root often does not exist yet on the very
+  //    first `file/create` of a fresh session, so fall back to the nearest
+  //    existing ancestor and re-append the remainder. If not even an ancestor
+  //    is resolvable we fail closed.
+  const rootCanonical = realpathOfNearestExisting(root);
+  if (rootCanonical === null) return null;
+
+  // 3. Canonicalize the target the same way. This resolves every real symlink
+  //    along the path while still supporting not-yet-created leaf files.
+  const targetCanonical = realpathOfNearestExisting(resolved);
+  if (targetCanonical === null) return null;
+
+  // 4. Containment check against the canonical root.
+  if (
+    targetCanonical !== rootCanonical &&
+    !targetCanonical.startsWith(rootCanonical + path.sep)
+  ) {
+    return null;
+  }
+
+  return targetCanonical;
+}
+
+/**
+ * Walk up from `absPath` until an existing ancestor is found, canonicalize it
+ * with fs.realpathSync, then re-append the non-existing tail segments.
+ * @param {string} absPath Already-lexically-normalized absolute path.
+ * @returns {string|null} Canonical absolute path, or null if unresolvable.
+ */
+function realpathOfNearestExisting(absPath) {
+  const tail = [];
+  let current = absPath;
+  // Bounded loop: path depth is finite; the guard avoids pathological input.
+  for (let depth = 0; depth < 256; depth += 1) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return null; // reached filesystem root, no luck
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return null;
 }
 
 export function listWorkspaceFiles(workspaceRoot, relPath = '') {
