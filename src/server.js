@@ -349,19 +349,44 @@ export function createPiRunnerServer(config, deps = {}) {
       lastActivityAt: Date.now(),
       isolated: 'direct',
       proc: null,
+      // Per-turn output tracking — pi CLI silently swallows LLM errors (e.g. 401/Forbidden,
+      // quota, bad model) by ending the turn with an empty assistant message and
+      // usage.totalTokens === 0, emitting no error event at all. We track whether the
+      // current turn produced ANY output (text / thinking / tool activity) so we can
+      // synthesize an explicit llm_error event when it did not.
+      turnHadOutput: false,
+      turnAssistantUsage: null,
     };
 
     const handleSessionEvent = (ev) => {
         state.lastActivityAt = Date.now();
         const delta = extractTextDelta(ev);
-        if (delta) state.outputText += delta;
+        if (delta) { state.outputText += delta; state.turnHadOutput = true; }
         const tDelta = extractThinkingDelta(ev);
-        if (tDelta) state.thinkingText += tDelta;
+        if (tDelta) { state.thinkingText += tDelta; state.turnHadOutput = true; }
 
-        if (ev?.type === 'turn_end') {
-          state.turnCount += 1;
+        // Capture assistant usage so we can tell a swallowed LLM error from a legitimately
+        // terse reply. An assistant message with empty text content AND usage.totalTokens===0
+        // means the upstream LLM produced nothing — almost always an auth/quota/model error.
+        if ((ev?.type === 'message_end' || ev?.type === 'turn_end') && ev.message?.role === 'assistant') {
+          const msg = ev.message;
+          if (msg.provider) state.lastProvider = String(msg.provider);
+          if (msg.model) state.lastModelId = String(msg.model);
+          const usage = msg.usage || {};
+          const usageEmpty = Number(usage.totalTokens || 0) === 0;
+          const hasTextContent = Array.isArray(msg.content) && msg.content.some(
+            (part) => part && (part.type === 'text' ? String(part.text || '').trim().length > 0 : part.type !== 'text')
+          );
+          state.turnHadOutput = state.turnHadOutput || hasTextContent;
+          state.turnAssistantUsage = {
+            totalTokens: Number(usage.totalTokens || 0),
+            usageEmpty,
+            hasTextContent,
+          };
         }
+
         if (ev?.type === 'tool_execution_start' || ev?.type === 'tool_execution_end') {
+          state.turnHadOutput = true;
           const tName = String(ev.toolName || ev.name || '').toLowerCase();
           if (tName === 'write' || tName === 'edit' || tName === 'str_replace_editor' || tName === 'write_to_file' || tName === 'edit_file' || tName === 'replace_file_content' || tName === 'multi_replace_file_content' || tName === 'create_file') {
             const p = ev.args?.path || ev.input?.path || ev.path || '';
@@ -377,6 +402,38 @@ export function createPiRunnerServer(config, deps = {}) {
             }
           }
         }
+
+        // ── Empty-turn LLM error detection ──────────────────────────────────
+        // pi CLI does NOT surface upstream LLM errors (401/Forbidden, quota,
+        // invalid model, network) as RPC error events. It silently ends the turn
+        // with an empty assistant message and usage.totalTokens === 0. If a whole
+        // turn produced no text/thinking/tool activity, synthesize an explicit
+        // llm_error so the browser console actually shows the failure.
+        if (ev?.type === 'turn_end') {
+          state.turnCount += 1;
+          const usage = state.turnAssistantUsage || {};
+          const swallowed =
+            !state.turnHadOutput &&
+            (usage.usageEmpty === true || usage.totalTokens === 0);
+          if (swallowed) {
+            const model = state.lastModelId || '';
+            pushSessionEvent(state, 'pi_event', {
+              type: 'llm_error',
+              error: 'LLM returned an empty response (likely auth/quota/model error)',
+              hint:
+                '上游 LLM 未返回任何内容（常见原因：API Key 失效/无权限、配额耗尽、模型名不可用、网络错误）。' +
+                'pi CLI 将该错误静默吞掉，此处由 pi-runner 检测空回合后合成上报。请核对 provider/model 与 apiKey 配置。',
+              provider: state.lastProvider || '',
+              model,
+              turnCount: state.turnCount,
+              assistantUsage: state.turnAssistantUsage,
+            });
+            state.status = 'idle';
+          }
+        }
+        // Reset per-turn trackers at turn boundary
+        state.turnHadOutput = false;
+        state.turnAssistantUsage = null;
 
         if (ev?.type === 'extension_ui_request' && ev.id) {
           if (state.stopCondition.autoApproveUi && ev.method === 'confirm') {
