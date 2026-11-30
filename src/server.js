@@ -34,7 +34,8 @@ import {
 import { JsonRpcStdioProcess } from './acpBridge.js';
 import { BACKEND_IDS, createBackendManager, isValidProtocol } from './backendRegistry.js';
 import { renderAdminDashboardHtml } from './adminUi.js';
-import { TerminalPassthroughProcess } from './terminalBridge.js';
+import { TerminalPassthroughProcess, getTerminalPtyBackend } from './terminalBridge.js';
+import { createFnEngine } from './routes/fn.js';
 import { renderTerminalHtml } from './terminalUi.js';
 import { renderSingleSessionHtml } from './sessionUi.js';
 import { renderOverviewHtml } from './overviewUi.js';
@@ -75,7 +76,7 @@ function appendBounded(current, delta, maxChars = MAX_TEXT_CHARS) {
 
 function corsHeaders(corsOrigin) {
   const h = {
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID, X-Elyfn-Async, Prefer',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   };
   if (corsOrigin) {
@@ -275,6 +276,7 @@ export function createPiRunnerServer(config, deps = {}) {
   }
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
   const adminAuthGuard = createAuthFailureGuard();
+  const fnEngine = createFnEngine(config, { adminAuthGuard, buildUiCsp });
 
   fs.mkdirSync(config.sessionsDir, { recursive: true });
   fs.mkdirSync(config.workspacesDir, { recursive: true });
@@ -1011,6 +1013,8 @@ export function createPiRunnerServer(config, deps = {}) {
           ok: true,
           service: 'pi-runner',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          terminalPtyBackend: getTerminalPtyBackend(),
+          fnPools: fnEngine.stats(),
         },
         config.corsOrigin
       );
@@ -1433,7 +1437,7 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       const adminMatch = pathname.match(
-        /^\/pi\/admin\/(?:sessions\/)?(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input|trace)$/
+        /^\/pi\/admin\/(?:sessions\/)?(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input|terminal-resize|trace)$/
       );
       if (!adminMatch) {
         return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
@@ -1856,6 +1860,35 @@ export function createPiRunnerServer(config, deps = {}) {
           }
         }
 
+        if (action === 'terminal-resize') {
+          const session = adminSessions.get(key);
+          if (!session || !session.proc || session.proc.closed) {
+            return sendJson(res, 409, { ok: false, error: 'No active terminal session' }, config.corsOrigin);
+          }
+          if (typeof session.proc.resize !== 'function') {
+            return sendJson(res, 409, { ok: false, error: 'Active session is not running in terminal passthrough mode' }, config.corsOrigin);
+          }
+          const cols = Number(body.cols);
+          const rows = Number(body.rows);
+          if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols <= 0 || rows <= 0) {
+            return sendJson(res, 400, { ok: false, error: 'Invalid `cols` or `rows` for terminal-resize' }, config.corsOrigin);
+          }
+          const resized = session.proc.resize(cols, rows);
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              resized,
+              cols: session.proc.cols,
+              rows: session.proc.rows,
+              pty: Boolean(session.proc.ptyActive),
+              ptyBackend: session.proc.ptyBackend || getTerminalPtyBackend(),
+            },
+            config.corsOrigin
+          );
+        }
+
         if (action === 'abort') {
           const session = adminSessions.get(key);
           if (!session || !session.proc || session.proc.closed) {
@@ -1912,6 +1945,10 @@ export function createPiRunnerServer(config, deps = {}) {
       }
     }
 
+    if (await fnEngine.handleRequest(req, res, urlObj)) {
+      return;
+    }
+
     return sendJson(res, 404, { ok: false, error: 'Not found' }, config.corsOrigin);
     } catch (err) {
       return sendJson(
@@ -1963,9 +2000,14 @@ export function createPiRunnerServer(config, deps = {}) {
       endSubs(sess.subscribers);
       if (sess.proc) stops.push(sess.proc.shutdown(1500));
     }
+    stops.push(fnEngine.shutdown());
     await Promise.allSettled(stops);
     await new Promise((resolve) => server.close(() => resolve()));
   }
 
-  return { server, closeAll };
+  server.on('close', () => {
+    void fnEngine.shutdown();
+  });
+
+  return { server, closeAll, fnEngine };
 }

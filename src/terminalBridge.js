@@ -1,104 +1,41 @@
 /**
  * @file src/terminalBridge.js
- * @description Zero-dependency Terminal Passthrough Mode (`protocol: "terminal"`) for any Coding Agent CLI.
+ * @description Pure Node.js Terminal Passthrough Mode (`protocol: "terminal"`) for any Coding Agent CLI.
  *
- * - On POSIX (Linux/macOS): uses Python 3 stdlib `pty` wrapper when available so interactive CLIs
- *   receive a real TTY (`isatty() === true`, ANSI colors, prompt echo); falls back to stdio pipe otherwise.
- * - On native Windows: spawns cleanly via stdio pipe (`windowsHide: true`, `.cmd` shim resolution).
- * - Streams raw ANSI chunks as `terminal_data` events AND stripped text as `message_update` so
- *   both `/pi/terminal/:room/:nodeId` and Canvas cards receive live output.
+ * - Zero Python dependency: uses optional `node-pty` when installed for a real PTY
+ *   (`isatty() === true`, ANSI colors, cursor control, dynamic `resize(cols, rows)`).
+ * - Falls back transparently to Node `child_process.spawn` stdio pipes when `node-pty`
+ *   is not installed, exposing `ptyActive: false` and `ptyBackend: 'pipe'` to callers/UI.
+ * - Preserves trunk reliability hardening: stdin error listener, try/catch on resize,
+ *   graceful shutdown with SIGKILL fallback, plus `new_session` and `sendUiResponse` support.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { IS_WINDOWS, resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 
-let cachedPython3Available = null;
+const require = createRequire(import.meta.url);
 
-function isPython3PtyAvailable() {
-  if (IS_WINDOWS) return false;
-  if (cachedPython3Available !== null) return cachedPython3Available;
+let cachedNodePty = undefined;
+
+function loadNodePty() {
+  if (cachedNodePty !== undefined) return cachedNodePty;
   try {
-    const res = spawnSync('python3', ['-c', 'import pty, select, os'], {
-      stdio: 'ignore',
-      timeout: 1500,
-    });
-    cachedPython3Available = res.status === 0;
+    const mod = require('node-pty');
+    cachedNodePty = mod && typeof mod.spawn === 'function' ? mod : null;
   } catch {
-    cachedPython3Available = false;
+    cachedNodePty = null;
   }
-  return cachedPython3Available;
+  return cachedNodePty;
 }
 
-// Inline zero-dependency PTY bridge for POSIX hosts with SIGTERM/SIGHUP process-group cleanup
-const PY_PTY_BRIDGE = `
-import os, pty, select, sys, signal
-argv = sys.argv[1:]
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp(argv[0], argv)
+export function isNodePtyAvailable() {
+  return Boolean(loadNodePty());
+}
 
-stop_requested = False
-
-def _kill_child_group(sig):
-    try:
-        os.killpg(pid, sig)
-    except OSError:
-        try:
-            os.kill(pid, sig)
-        except OSError:
-            pass
-
-def _on_signal(signum, _frame):
-    global stop_requested
-    stop_requested = True
-    _kill_child_group(signum)
-
-signal.signal(signal.SIGTERM, _on_signal)
-signal.signal(signal.SIGHUP, _on_signal)
-signal.signal(signal.SIGINT, _on_signal)
-
-stdin_fd = sys.stdin.fileno()
-stdout_fd = sys.stdout.fileno()
-try:
-    while not stop_requested:
-        rlist = [fd]
-        if stdin_fd is not None:
-            rlist.append(stdin_fd)
-        try:
-            r, _, _ = select.select(rlist, [], [], 0.2)
-        except InterruptedError:
-            continue
-        if fd in r:
-            try:
-                data = os.read(fd, 4096)
-            except OSError:
-                break
-            if not data:
-                break
-            os.write(stdout_fd, data)
-        if stdin_fd is not None and stdin_fd in r:
-            try:
-                inp = os.read(stdin_fd, 4096)
-            except OSError:
-                inp = b""
-            if not inp:
-                stdin_fd = None
-                _kill_child_group(signal.SIGTERM)
-            else:
-                os.write(fd, inp)
-finally:
-    _kill_child_group(signal.SIGTERM)
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-    try:
-        _, status = os.waitpid(pid, 0)
-        code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else 0
-    except Exception:
-        code = 0
-    sys.exit(code)
-`.trim();
+export function getTerminalPtyBackend() {
+  return isNodePtyAvailable() ? 'node-pty' : 'pipe';
+}
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07)/g;
@@ -109,7 +46,7 @@ export function stripAnsi(text) {
 
 /**
  * Interactive Terminal Passthrough process adapter (`protocol === 'terminal'`).
- * Implements the same lifecycle contract as `PiRpcProcess` plus `writeRaw(data)`.
+ * Implements the same lifecycle contract as `PiRpcProcess` plus `writeRaw(data)` and `resize(cols, rows)`.
  */
 export class TerminalPassthroughProcess {
   constructor({
@@ -119,6 +56,8 @@ export class TerminalPassthroughProcess {
     cwd,
     env,
     usePty = true,
+    cols = 120,
+    rows = 32,
     isolated = 'direct',
     onEvent,
     onExit,
@@ -130,20 +69,24 @@ export class TerminalPassthroughProcess {
     this.cwd = cwd;
     this.env = env;
     this.usePty = Boolean(usePty);
+    this.cols = Math.max(20, Math.min(400, Number(cols) || 120));
+    this.rows = Math.max(5, Math.min(200, Number(rows) || 32));
     this.isolated = isolated;
     this.onEvent = onEvent || (() => {});
     this.onExit = onExit || (() => {});
 
     this.child = null;
+    this.ptyProc = null;
     this.closed = false;
     this.ptyActive = false;
+    this.ptyBackend = 'pipe';
     this.startedAt = Date.now();
     this.lastActivityAt = this.startedAt;
     this.stderrLines = [];
   }
 
   start() {
-    if (this.child && !this.closed) return;
+    if ((this.child || this.ptyProc) && !this.closed) return;
     this.closed = false;
 
     const baseSpec = resolveCrossPlatformSpawn(this.binPath, this.extraArgs);
@@ -153,29 +96,7 @@ export class TerminalPassthroughProcess {
       FORCE_COLOR: '1',
     };
 
-    let child;
-    if (!IS_WINDOWS && this.usePty && !baseSpec.shell && isPython3PtyAvailable()) {
-      this.ptyActive = true;
-      child = spawn('python3', ['-u', '-c', PY_PTY_BRIDGE, baseSpec.cmd, ...baseSpec.args], {
-        cwd: this.cwd,
-        env: childEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-    } else {
-      this.ptyActive = false;
-      child = spawn(baseSpec.cmd, baseSpec.args, {
-        cwd: this.cwd,
-        env: childEnv,
-        shell: baseSpec.shell,
-        windowsHide: baseSpec.windowsHide,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-    }
-    this.child = child;
-    child.stdin?.on('error', () => {});
-
-    const emitChunk = (stream, buf) => {
-      const raw = buf.toString('utf8');
+    const emitChunk = (stream, raw) => {
       if (!raw) return;
       this.lastActivityAt = Date.now();
       this.onEvent({
@@ -184,6 +105,7 @@ export class TerminalPassthroughProcess {
         protocol: 'terminal',
         stream,
         pty: this.ptyActive,
+        ptyBackend: this.ptyBackend,
         data: raw,
       });
       const clean = stripAnsi(raw);
@@ -197,14 +119,58 @@ export class TerminalPassthroughProcess {
       }
     };
 
-    child.stdout.on('data', (chunk) => emitChunk('stdout', chunk));
+    const nodePty = this.usePty ? loadNodePty() : null;
+    if (nodePty && !baseSpec.shell) {
+      try {
+        const ptyProc = nodePty.spawn(baseSpec.cmd, baseSpec.args, {
+          name: 'xterm-256color',
+          cols: this.cols,
+          rows: this.rows,
+          cwd: this.cwd,
+          env: childEnv,
+        });
+        this.ptyProc = ptyProc;
+        this.ptyActive = true;
+        this.ptyBackend = 'node-pty';
+
+        ptyProc.onData((data) => emitChunk('stdout', String(data)));
+        ptyProc.onExit(({ exitCode, signal }) => {
+          this.ptyProc = null;
+          this.closed = true;
+          this.onExit({ code: exitCode, signal, stderr: this.stderrLines.slice(-5).join('\n') });
+        });
+        return;
+      } catch (err) {
+        this.onEvent({
+          type: 'runner_error',
+          backend: this.backend,
+          protocol: 'terminal',
+          error: `node-pty spawn failed, falling back to stdio pipe: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
+    // Pure Node.js stdio pipe fallback (zero Python dependency)
+    this.ptyActive = false;
+    this.ptyBackend = 'pipe';
+    const child = spawn(baseSpec.cmd, baseSpec.args, {
+      cwd: this.cwd,
+      env: childEnv,
+      shell: baseSpec.shell,
+      windowsHide: baseSpec.windowsHide,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child = child;
+    child.stdin?.on('error', () => {});
+
+    child.stdout.on('data', (chunk) => emitChunk('stdout', chunk.toString('utf8')));
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8');
       if (text.trim()) {
         this.stderrLines.push(text.trim().slice(0, 500));
         if (this.stderrLines.length > 30) this.stderrLines.shift();
       }
-      emitChunk('stderr', chunk);
+      emitChunk('stderr', text);
     });
 
     child.on('error', (err) => {
@@ -218,11 +184,34 @@ export class TerminalPassthroughProcess {
     });
   }
 
+  resize(cols, rows) {
+    const c = Math.max(20, Math.min(400, Math.floor(Number(cols) || this.cols)));
+    const r = Math.max(5, Math.min(200, Math.floor(Number(rows) || this.rows)));
+    this.cols = c;
+    this.rows = r;
+    if (this.ptyProc && !this.closed && typeof this.ptyProc.resize === 'function') {
+      try {
+        this.ptyProc.resize(c, r);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   writeRaw(data) {
-    if (!this.child || this.closed || !this.child.stdin || this.child.stdin.destroyed) {
+    if (this.closed) {
       throw new Error(`${this.backend} terminal process is not running`);
     }
     this.lastActivityAt = Date.now();
+    if (this.ptyProc) {
+      this.ptyProc.write(String(data));
+      return;
+    }
+    if (!this.child || !this.child.stdin || this.child.stdin.destroyed) {
+      throw new Error(`${this.backend} terminal process is not running`);
+    }
     this.child.stdin.write(String(data), 'utf8');
   }
 
@@ -242,8 +231,21 @@ export class TerminalPassthroughProcess {
           backend: this.backend,
           protocol: 'terminal',
           pty: this.ptyActive,
-          pid: this.child?.pid || null,
+          ptyBackend: this.ptyBackend,
+          cols: this.cols,
+          rows: this.rows,
+          pid: this.ptyProc?.pid || this.child?.pid || null,
         },
+      };
+    }
+
+    if (type === 'resize') {
+      const resized = this.resize(commandObj.cols, commandObj.rows);
+      return {
+        type: 'response',
+        command: 'resize',
+        success: true,
+        data: { resized, cols: this.cols, rows: this.rows, pty: this.ptyActive, ptyBackend: this.ptyBackend },
       };
     }
 
@@ -255,22 +257,25 @@ export class TerminalPassthroughProcess {
         type: 'response',
         command: type,
         success: true,
-        data: { accepted: true, backend: this.backend, protocol: 'terminal', pty: this.ptyActive },
+        data: { accepted: true, backend: this.backend, protocol: 'terminal', pty: this.ptyActive, ptyBackend: this.ptyBackend },
       };
     }
 
     if (type === 'abort') {
-      // Send Ctrl+C to interactive terminal
       try {
         this.writeRaw('\x03');
       } catch {
-        safeKillChild(this.child, 'SIGINT');
+        if (this.ptyProc) {
+          try { this.ptyProc.kill('SIGINT'); } catch { /* ignore */ }
+        } else {
+          safeKillChild(this.child, 'SIGINT');
+        }
       }
       return {
         type: 'response',
         command: 'abort',
         success: true,
-        data: { backend: this.backend, protocol: 'terminal', sentCtrlC: true },
+        data: { backend: this.backend, protocol: 'terminal', sentCtrlC: true, aborted: true },
       };
     }
 
@@ -301,12 +306,45 @@ export class TerminalPassthroughProcess {
   }
 
   async shutdown(graceMs = 3000) {
-    if (!this.child || this.closed) {
+    if ((!this.child && !this.ptyProc) || this.closed) {
       this.closed = true;
       return;
     }
     this.closed = true;
+
+    if (this.ptyProc) {
+      const ptyProc = this.ptyProc;
+      this.ptyProc = null;
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          resolve();
+        };
+        try {
+          if (typeof ptyProc.onExit === 'function') {
+            ptyProc.onExit(done);
+          }
+        } catch {
+          // ignore
+        }
+        const killTimer = setTimeout(() => {
+          try { ptyProc.kill('SIGKILL'); } catch { /* ignore */ }
+          done();
+        }, graceMs);
+        killTimer.unref?.();
+        try {
+          ptyProc.kill('SIGTERM');
+        } catch {
+          done();
+        }
+      });
+    }
+
     const child = this.child;
+    this.child = null;
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {

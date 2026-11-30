@@ -117,7 +117,26 @@ export function loadConfig(env = process.env) {
     atlasAgentApiKey: String(env.ATLAS_AGENT_API_KEY || env.AGENT_API_KEY || '').trim(),
     atlasMcpCmd: String(env.ATLAS_MCP_CMD || 'node').trim(),
     atlasMcpArgs,
-    elyfnInstallPath: String(env.ELYFN_INSTALL_PI_PATH || '/setup/install-pi?async=1').trim(),
+    elyfnInstallPath: String(env.PI_FN_INSTALL_PI_PATH || env.ELYFN_INSTALL_PI_PATH || '/setup/install-pi?async=1').trim(),
+    // Built-in JS/TS function engine (migrated from elyfn, backed by reusable child-process worker pools)
+    // Prefer PI_FN_* and fall back to legacy ELYFN_* env vars.
+    fnBaseDir: path.resolve(env.PI_FN_BASE_DIR || env.ELYFN_BASE_DIR || path.join(dataDir, 'functions')),
+    fnExecKey: String(env.PI_FN_EXEC_KEY || env.ELYFN_EXEC_KEY || '').trim(),
+    fnMinWorkers: parseNonNegativeInt(env.PI_FN_MIN_WORKERS, 1, 16),
+    fnMaxConcurrency: parsePositiveInt(env.PI_FN_MAX_CONCURRENCY || env.ELYFN_MAX_CONCURRENCY, 8, 1, 64),
+    fnMaxAsyncConcurrency: parsePositiveInt(env.PI_FN_MAX_ASYNC_CONCURRENCY || env.ELYFN_MAX_ASYNC_CONCURRENCY, 4, 1, 64),
+    fnMaxTestConcurrency: parsePositiveInt(env.PI_FN_MAX_TEST_CONCURRENCY || env.ELYFN_MAX_TEST_CONCURRENCY, 2, 1, 16),
+    fnMaxWorkerMemMb: parsePositiveInt(env.PI_FN_MAX_WORKER_MEM_MB || env.ELYFN_MAX_WORKER_MEM_MB, 64, 16, 2048),
+    fnTimeoutMs: parsePositiveInt(env.PI_FN_TIMEOUT_MS || env.ELYFN_TIMEOUT_MS, 5000, 500, 300000),
+    fnAsyncTimeoutMs: parsePositiveInt(env.PI_FN_ASYNC_TIMEOUT_MS || env.ELYFN_ASYNC_TIMEOUT_MS, 300000, 1000, 3600000),
+    fnQueueTimeoutMs: parsePositiveInt(env.PI_FN_QUEUE_TIMEOUT_MS || env.ELYFN_QUEUE_TIMEOUT_MS, 15000, 500, 300000),
+    fnJobTtlMs: parsePositiveInt(env.PI_FN_JOB_TTL_MS || env.ELYFN_JOB_TTL_MS, 1800000, 10000, 86400000),
+    fnMaxJobs: parsePositiveInt(env.PI_FN_MAX_JOBS || env.ELYFN_MAX_JOBS, 200, 10, 5000),
+    fnMaxFileBytes: parsePositiveInt(env.PI_FN_MAX_FILE_SIZE || env.ELYFN_MAX_FILE_SIZE, 2 * 1024 * 1024, 1024, 20 * 1024 * 1024),
+    fnWorkerEnvAllow: String(env.PI_FN_WORKER_ENV_ALLOW || env.ELYFN_WORKER_ENV_ALLOW || env.PI_WORKER_ENV_ALLOW || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
     defaultBackend: ['pi', 'claude', 'codex', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh', 'muse', 'opencode', 'cursor', 'kiro'].includes(
       String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
     )
