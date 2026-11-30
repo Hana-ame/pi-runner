@@ -44,15 +44,15 @@ const MUTANTS = [
       '让 getClientIp 重新盲信 X-Forwarded-For 最左段（修复前的漏洞行为）',
     file: 'src/auth.js',
     find: `  const realIp = headers['x-real-ip'];
-  if (typeof realIp === 'string' && realIp.trim()) {
-    return normalizeIpCandidate(realIp.trim());
-  }`,
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return normalizeIpCandidate(realIp.trim());
+    }`,
     replace: `  const _xff = headers['x-forwarded-for'];
-  if (typeof _xff === 'string' && _xff.trim()) {
-    return normalizeIpCandidate(_xff.split(',')[0].trim());
-  }`,
+    if (typeof _xff === 'string' && _xff.trim()) {
+      return normalizeIpCandidate(_xff.split(',')[0].trim());
+    }`,
     // 该防线由这条用例守护
-    guardTest: 'X-Forwarded-For spoofing must not bypass the IP lockout',
+    guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
   },
   {
     id: 'workspace-symlink-realpath',
