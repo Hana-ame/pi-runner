@@ -5,25 +5,50 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   test:
+    name: Unit / node ${{ matrix.node-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         node-version: [18.x, 20.x, 22.x]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+
       - name: Environment info
         run: |
           node -v
           npm -v
           git --version
-      - name: Install
-        run: npm install --no-audit --no-fund
+
+      # 本仓库声明零依赖：没有 lockfile 且 deps 为空时不必假装安装，
+      # 否则 `npm install` 会凭空生成一个 package-lock.json，让工作区变脏。
+      - name: Install (skipped for zero-dependency repos)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            deps=$(node -p "Object.keys({...require('./package.json').dependencies, ...require('./package.json').devDependencies}).length")
+            if [ "$deps" -gt 0 ]; then
+              npm install --no-audit --no-fund
+            else
+              echo "no dependencies declared — skipping install"
+            fi
+          fi
+
       - name: Syntax check
         run: |
           fail=0
@@ -31,8 +56,26 @@ jobs:
             node --check "$f" || fail=1
           done < <(find . -path ./node_modules -prune -o \( -name '*.js' -o -name '*.mjs' \) -print)
           exit $fail
+
       - name: Test
         run: npm test
+
+  # 单元测试守的是函数级行为；这条冒烟把 index.js 真启起来，走一遍
+  # 上传 → 执行 → 目录 → 管理面鉴权 → CORS 预检 → 异步 job → 删除下线。
+  # 401/403 语义、OPTIONS 预检这类「装配层契约」只有真实请求能验。
+  smoke:
+    name: Smoke / fn HTTP contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Boot pi-runner and walk the /fn/* contract
+        run: node scripts/smoke-fn.mjs
 
   # 安全变异校验：把每条安全防线故意改回漏洞版本，测试必须变红。
   # 手工「反向验证」只对做的那一次有效；这个 job 让它在每次 PR 都自动重跑，
@@ -40,9 +83,10 @@ jobs:
   mutation:
     name: Mutation / security defences
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22.x
       - name: Show mutants
