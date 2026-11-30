@@ -142,6 +142,30 @@ test('Overview UI routes (/pi/overview, /pi/timeline) and trace endpoint work en
     const tlRes = await fetch(`${base}/pi/timeline`);
     assert.equal(tlRes.status, 200);
 
+    // Room-scoped overview & timeline routes (/room/:room and /pi/room/:room)
+    const roomRes = await fetch(`${base}/room/atlas-workshop`);
+    assert.equal(roomRes.status, 200);
+    const roomHtml = await roomRes.text();
+    assert.ok(roomHtml.includes('/room/atlas-workshop'));
+    assert.ok(roomHtml.includes('新建下属 Session'));
+    assert.ok(roomHtml.includes('对齐所有时间轴（填充 idle）'));
+
+    const piRoomRes = await fetch(`${base}/pi/room/team/demo`);
+    assert.equal(piRoomRes.status, 200);
+    const piRoomHtml = await piRoomRes.text();
+    assert.ok(piRoomHtml.includes('/room/team/demo'));
+
+    const badRoomRes = await fetch(`${base}/room/bad%20room!`);
+    assert.equal(badRoomRes.status, 400);
+
+    const filteredListRes = await fetch(`${base}/pi/admin/sessions?room=atlas-workshop`, {
+      headers: { 'X-Pi-Admin-Key': config.adminKey },
+    });
+    assert.equal(filteredListRes.status, 200);
+    const filteredListData = await filteredListRes.json();
+    assert.equal(filteredListData.ok, true);
+    assert.ok(Array.isArray(filteredListData.sessions));
+
     const listRes = await fetch(`${base}/pi/admin/sessions`, {
       headers: { 'X-Pi-Admin-Key': config.adminKey },
     });

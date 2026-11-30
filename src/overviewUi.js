@@ -14,15 +14,28 @@
  * - Click session title or "进入对话 ↗" opens the existing single-session chat UI (`/pi/ui/:room/:nodeId`)
  */
 
-export function renderOverviewHtml({ standalonePreview = false } = {}) {
-  const bootJson = JSON.stringify({ standalonePreview: Boolean(standalonePreview) }).replace(/</g, '\\u003c');
+function escapeHtmlAttr(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function renderOverviewHtml({ standalonePreview = false, room = '' } = {}) {
+  const scopedRoom = typeof room === 'string' ? room.trim() : '';
+  const safeRoom = escapeHtmlAttr(scopedRoom);
+  const bootJson = JSON.stringify({
+    standalonePreview: Boolean(standalonePreview),
+    room: scopedRoom,
+  }).replace(/</g, '\\u003c');
 
   return `<!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>pi-runner · 会话总览 & Timeline</title>
+  <title>${scopedRoom ? `pi-runner · Room: ${safeRoom} · Timeline` : 'pi-runner · 会话总览 & Timeline'}</title>
   <script>
     (function () {
       try {
@@ -348,17 +361,20 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
     @media (max-width: 1160px) {
       .ov-grid-head { display: none; }
       .ov-row-main {
-        grid-template-columns: 26px 1fr auto;
+        grid-template-columns: 26px minmax(0, 1.3fr) minmax(88px, auto) minmax(88px, auto) auto;
         grid-template-areas:
-          "chev title open"
-          "chev meta open"
-          "tl tl tl";
+          "chev title title title open"
+          "chev model runtime usage open"
+          "tl tl tl tl tl";
       }
       .col-chev { grid-area: chev; }
       .col-title { grid-area: title; }
-      .col-model, .col-runtime, .col-usage { grid-area: meta; }
+      .col-model { grid-area: model; }
+      .col-runtime { grid-area: runtime; }
+      .col-usage { grid-area: usage; }
       .col-timeline { grid-area: tl; }
       .col-open { grid-area: open; }
+      .ov-session.expanded > .ov-row-main .col-timeline { display: none; }
     }
 
     .ov-session {
@@ -847,17 +863,65 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
       gap: 8px;
     }
     .chat-modal-foot input { flex: 1; }
+    /* ── Room Bar & Session Actions ── */
+    .room-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(99, 102, 241, 0.45);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .room-create-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .room-create-bar .room-bar-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-dim);
+      margin-right: 4px;
+    }
+    .room-link {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .room-link:hover {
+      text-decoration: underline;
+    }
+    .btn.danger {
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #f87171;
+    }
+    .btn.danger:hover {
+      background: rgba(239, 68, 68, 0.14);
+    }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span>pi-runner</span>
-      <span class="brand-badge">HARNESS</span>
-      <span style="color:var(--text-dim);font-weight:500;">会话总览 &amp; Timeline</span>
+      <span class="brand-badge">${scopedRoom ? 'ROOM' : 'HARNESS'}</span>
+      ${scopedRoom
+        ? `<span class="room-pill" id="roomBadge">/room/${safeRoom}</span><span style="color:var(--text-dim);font-weight:500;">下属会话 &amp; Timeline</span>`
+        : '<span style="color:var(--text-dim);font-weight:500;">会话总览 &amp; Timeline</span>'}
       <span class="pill" id="connPill">未连接</span>
     </div>
     <div class="topbar-right">
+      ${scopedRoom ? '<a class="btn" id="allOverviewLink" href="/pi/overview">← 全局总览</a>' : ''}
       <input type="password" id="adminKeyInput" placeholder="PI_ADMIN_KEY" style="width:165px;" />
       <button id="btnConnect" class="primary" type="button">连接</button>
       <button id="btnToggleDemo" type="button">演示数据</button>
@@ -867,7 +931,28 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
   </header>
 
   <main class="container">
-    <!-- Controls Bar -->
+${scopedRoom ? `    <!-- Room Session Management Bar -->
+    <section class="room-create-bar" id="roomCreateBar">
+      <span class="room-bar-label">新建下属 Session</span>
+      <input id="newNodeId" placeholder="nodeId（如 worker-1）" style="width:170px;" />
+      <select id="newBackend" title="选择 Agent 后端">
+        <option value="pi">pi</option>
+        <option value="agy">agy</option>
+        <option value="claude">claude</option>
+        <option value="codex">codex</option>
+        <option value="dsh">dsh</option>
+        <option value="opencode">opencode</option>
+        <option value="cursor">cursor</option>
+        <option value="kiro">kiro</option>
+        <option value="codebuddy">codebuddy</option>
+        <option value="qoder">qoder</option>
+        <option value="zcode">zcode</option>
+        <option value="muse">muse</option>
+      </select>
+      <input id="newPrompt" placeholder="可选：首条 Prompt（留空则仅打开对话页）" style="flex:1;min-width:200px;" />
+      <button id="btnCreateSession" class="primary" type="button">启动 / 进入 ↗</button>
+    </section>
+` : ''}    <!-- Controls Bar -->
     <section class="controls-bar">
       <div class="controls-left">
         <div class="seg-group" id="alignModeGroup" title="切换时间轴对齐模式">
@@ -896,7 +981,7 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
           <option value="idle">空闲</option>
           <option value="exited">已退出</option>
         </select>
-        <input id="globalSearch" type="search" placeholder="搜索标题 / 模型 / Room…" style="width:190px;" />
+        <input id="globalSearch" type="search" placeholder="${scopedRoom ? '搜索当前 Room 下的会话 / 节点 / 模型…' : '搜索标题 / 模型 / Room…'}" style="width:210px;" />
         <button id="btnRefresh" type="button">刷新</button>
       </div>
     </section>
@@ -996,6 +1081,10 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
     }
 
     function sessionKey(s) { return s.room + '::' + s.nodeId; }
+    function roomViewUrl(roomName) {
+      const encRoom = String(roomName || '').split('/').map(encodeURIComponent).join('/');
+      return '/room/' + encRoom;
+    }
     function sessionChatUrl(s) {
       const encRoom = s.room.split('/').map(encodeURIComponent).join('/');
       return '/pi/ui/' + encRoom + '/' + encodeURIComponent(s.nodeId);
@@ -1545,6 +1634,8 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
                 + '<a class="btn" href="' + esc(sessionChatUrl(s)) + '" data-open-chat="' + esc(key) + '">独立对话 ↗</a>'
                 + (!useDemo ? '<a class="btn" href="' + esc(sessionEditorUrl(s)) + '" target="_blank">编辑器</a>' : '')
                 + (!useDemo ? '<a class="btn" href="' + esc(sessionTerminalUrl(s)) + '" target="_blank">终端</a>' : '')
+                + (!useDemo ? '<button class="btn" type="button" data-session-action="abort" data-skey="' + esc(key) + '">中止</button>' : '')
+                + (!useDemo ? '<button class="btn danger" type="button" data-session-action="reset" data-skey="' + esc(key) + '">重置</button>' : '')
               + '</div>'
             + '</div>'
             + renderTimelineWidget(projItem, { compact: false })
@@ -1561,7 +1652,9 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
                 + '<span class="session-title" title="' + esc(s.title) + '">' + esc(s.title) + '</span>'
               + '</div>'
               + '<div class="session-sub">'
-                + '<span>' + esc(s.room) + '/' + esc(s.nodeId) + '</span>'
+                + (BOOT.room
+                  ? '<span>' + esc(s.nodeId) + '</span>'
+                  : '<a class="room-link" href="' + esc(roomViewUrl(s.room)) + '" onclick="event.stopPropagation()" title="进入 Room 视图">' + esc(s.room) + '</a><span>/' + esc(s.nodeId) + '</span>')
                 + '<span class="tag-mini">' + esc(s.backend || 'pi') + '</span>'
                 + '<span class="tag-mini">' + esc(s.status || 'idle') + '</span>'
               + '</div>'
@@ -1578,7 +1671,7 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
               + '<span class="metric-main">' + fmtTokens(tok) + ' tok</span>'
               + '<span class="metric-sub">' + fmtCost(cost) + '</span>'
             + '</div>'
-            + '<div class="col-timeline">' + renderTimelineWidget(projItem, { compact: true }) + '</div>'
+            + '<div class="col-timeline">' + (isExpanded ? '<span style="font-size:11px;color:var(--text-muted);">已在下方展开完整时间轴 ↓</span>' : renderTimelineWidget(projItem, { compact: true })) + '</div>'
             + '<div class="col-open" style="text-align:right;">'
               + '<a class="btn" href="' + esc(sessionChatUrl(s)) + '" data-open-chat="' + esc(key) + '" onclick="event.stopPropagation()">对话 ↗</a>'
             + '</div>'
@@ -1604,6 +1697,34 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
             expandedKeys.add(key);
             renderAll();
             if (!useDemo) await fetchSessionTraceDetail(key);
+          }
+        });
+      });
+
+      // Abort / Reset session actions
+      document.querySelectorAll('[data-session-action]').forEach((btn) => {
+        btn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          const action = btn.getAttribute('data-session-action');
+          const key = btn.getAttribute('data-skey');
+          const s = sessions.find((x) => sessionKey(x) === key);
+          if (!s) return;
+          const adminKey = getAdminKey();
+          if (!adminKey) return;
+          if (action === 'reset' && !confirm('确定要重置会话 ' + s.room + '/' + s.nodeId + ' 吗？')) return;
+          const encRoom = s.room.split('/').map(encodeURIComponent).join('/');
+          const url = '/pi/admin/' + encRoom + '/' + encodeURIComponent(s.nodeId) + '/' + action;
+          btn.disabled = true;
+          try {
+            await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': adminKey },
+              body: JSON.stringify({}),
+            });
+            await fetchLiveSessions();
+          } catch (_) {
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -1771,7 +1892,10 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
         return false;
       }
       try {
-        const res = await fetch('/pi/admin/sessions', { headers: { 'X-Pi-Admin-Key': key } });
+        const sessionsUrl = BOOT.room
+          ? '/pi/admin/sessions?room=' + encodeURIComponent(BOOT.room)
+          : '/pi/admin/sessions';
+        const res = await fetch(sessionsUrl, { headers: { 'X-Pi-Admin-Key': key } });
         const data = await res.json();
         if (!res.ok || !data.ok) throw new Error(data.error || 'HTTP ' + res.status);
         useDemo = false;
@@ -1838,7 +1962,14 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
     function enableDemoMode() {
       useDemo = true;
       if (sseAbort) { sseAbort.abort(); sseAbort = null; }
-      sessions = createDemoData();
+      const rawDemo = createDemoData();
+      sessions = BOOT.room
+        ? rawDemo.map((s, idx) => ({
+            ...s,
+            room: BOOT.room,
+            nodeId: s.nodeId || ('node-' + (idx + 1)),
+          }))
+        : rawDemo;
       // Expand first session by default so the user immediately sees the expanded trace view
       if (sessions.length > 0 && expandedKeys.size === 0) {
         expandedKeys.add(sessionKey(sessions[0]));
@@ -1909,6 +2040,72 @@ export function renderOverviewHtml({ standalonePreview = false } = {}) {
       $('chatModalBody').scrollTop = $('chatModalBody').scrollHeight;
       $('chatModalInput').value = '';
     });
+
+    const btnCreateSession = $('btnCreateSession');
+    if (btnCreateSession && BOOT.room) {
+      btnCreateSession.addEventListener('click', async () => {
+        const nodeId = ($('newNodeId')?.value || '').trim() || ('node-' + String(sessions.length + 1));
+        const backend = $('newBackend')?.value || 'pi';
+        const promptText = ($('newPrompt')?.value || '').trim();
+        const encRoom = BOOT.room.split('/').map(encodeURIComponent).join('/');
+        const targetChatUrl = '/pi/ui/' + encRoom + '/' + encodeURIComponent(nodeId);
+
+        if (useDemo) {
+          const now = Date.now();
+          const newDemo = {
+            room: BOOT.room,
+            nodeId,
+            title: promptText || ('新会话 · ' + nodeId),
+            backend,
+            protocol: backend === 'pi' ? 'pi-rpc' : 'acp',
+            model: backend === 'pi' ? 'deepseek-reasoner' : 'claude-sonnet-4',
+            provider: backend === 'pi' ? 'deepseek' : 'anthropic',
+            status: 'running',
+            turnCount: 1,
+            toolCallCount: 0,
+            createdAt: now - 3000,
+            lastActivityAt: now,
+            timing: { activeMs: 3000, idleMs: 0, wallMs: 3000 },
+            usage: { totalTokens: 420, costUsd: 0.002 },
+            segments: [
+              { id: 'in-' + now, lane: 'input', startMs: now - 3000, endMs: now - 2600, label: '用户输入', detail: promptText || '已启动会话' },
+              { id: 'md-' + now, lane: 'model', startMs: now - 2600, endMs: now, label: '模型思考中', detail: backend + ' 正在处理…' },
+            ],
+            entries: [
+              { id: 'e-in-' + now, kind: 'input', ts: now - 3000, text: promptText || ('在 Room ' + BOOT.room + ' 启动节点 ' + nodeId) },
+              { id: 'e-as-' + now, kind: 'assistant', ts: now - 2000, text: '（预览模式）已为 ' + BOOT.room + '/' + nodeId + ' 创建演示会话，实际运行会直接接入 ' + targetChatUrl + '。' },
+            ],
+          };
+          sessions = [newDemo, ...sessions];
+          expandedKeys.add(sessionKey(newDemo));
+          if ($('newNodeId')) $('newNodeId').value = '';
+          if ($('newPrompt')) $('newPrompt').value = '';
+          renderAll();
+          return;
+        }
+
+        const adminKey = getAdminKey();
+        if (promptText && adminKey) {
+          btnCreateSession.disabled = true;
+          try {
+            await fetch('/pi/admin/' + encRoom + '/' + encodeURIComponent(nodeId) + '/prompt', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': adminKey },
+              body: JSON.stringify({ message: promptText, backend }),
+            });
+            if ($('newNodeId')) $('newNodeId').value = '';
+            if ($('newPrompt')) $('newPrompt').value = '';
+            await fetchLiveSessions();
+            expandedKeys.add(BOOT.room + '::' + nodeId);
+            renderAll();
+          } finally {
+            btnCreateSession.disabled = false;
+          }
+        } else {
+          window.open(targetChatUrl, '_blank');
+        }
+      });
+    }
 
     // ── Init ──
     const saved = getAdminKey();

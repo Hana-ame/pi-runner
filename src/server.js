@@ -890,6 +890,24 @@ export function createPiRunnerServer(config, deps = {}) {
       return;
     }
 
+    // ── Room-Scoped Session Overview & Timeline Console (`/room/:room`, `/pi/room/:room`) ──
+    const roomViewMatch = pathname.match(/^\/(?:pi\/)?room\/(.+?)\/?$/);
+    if (method === 'GET' && roomViewMatch) {
+      const room = sanitizeIdentifier(roomViewMatch[1], true);
+      if (!room) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid room' }, config.corsOrigin);
+      }
+      const html = renderOverviewHtml({ standalonePreview: false, room });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
+    }
+
     // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
     if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
       const html = renderAdminDashboardHtml();
@@ -1111,8 +1129,18 @@ export function createPiRunnerServer(config, deps = {}) {
 
       // List active admin sessions (unified for Canvas, Overview Timeline & Management Console)
       if (method === 'GET' && pathname === '/pi/admin/sessions') {
+        const rawRoomFilter = urlObj.searchParams.get('room');
+        let roomFilter = '';
+        if (rawRoomFilter !== null && rawRoomFilter !== '') {
+          roomFilter = sanitizeIdentifier(rawRoomFilter, true);
+          if (!roomFilter) {
+            return sendJson(res, 400, { ok: false, error: 'Invalid room filter' }, config.corsOrigin);
+          }
+        }
         const now = Date.now();
-        const list = Array.from(adminSessions.values()).map((s) =>
+        const list = Array.from(adminSessions.values())
+          .filter((s) => !roomFilter || s.room === roomFilter)
+          .map((s) =>
           buildSessionOverviewItem(
             s.trace,
             {
