@@ -125,6 +125,7 @@ export function renderSingleSessionHtml({ room, nodeId }) {
       <span class="pill" id="mcpPill">MCP: 未注入</span>
     </div>
     <div class="toolbar">
+      <a class="link-btn" href="/pi/overview">← 总览时间轴</a>
       <a class="link-btn" id="backCanvasLink" href="/">← 返回画布</a>
       <button id="toggleMcpBtn" type="button">注入 Atlas MCP</button>
       <button id="refreshBtn" type="button">刷新</button>

@@ -106,6 +106,7 @@ export function renderAdminDashboardHtml() {
   <div class="controls">
     <input type="password" id="adminKeyInput" placeholder="输入 PI_ADMIN_KEY" style="width:200px" />
     <button class="secondary" id="btnConnect">连接</button>
+    <a class="link" href="/pi/overview" style="padding:6px 10px;border:1px solid var(--border);border-radius:8px;">总览 &amp; Timeline ↗</a>
     <button id="btnProbe">重新探知全部 Agent</button>
   </div>
 </header>

@@ -36,6 +36,17 @@ import { renderAdminDashboardHtml } from './adminUi.js';
 import { TerminalPassthroughProcess } from './terminalBridge.js';
 import { renderTerminalHtml } from './terminalUi.js';
 import { renderSingleSessionHtml } from './sessionUi.js';
+import { renderOverviewHtml } from './overviewUi.js';
+import {
+  buildSessionOverviewItem,
+  buildSessionTraceDetail,
+  createSessionTrace,
+  recordContextEvent,
+  recordPrompt,
+  recordSessionEvent,
+  setTraceModel,
+  setTraceTitle,
+} from './traceTracker.js';
 import { renderStandaloneEditorHtml } from './editorUi.js';
 import {
   createWorkspaceEntry,
@@ -238,6 +249,7 @@ export function createPiRunnerServer(config, deps = {}) {
     state.stopTriggered = true;
     state.lastStopReason = reason;
     clearSessionStopTimer(state);
+    recordContextEvent(state.trace, { label: '停止条件', text: reason });
     pushSessionEvent(state, 'pi_event', {
       type: 'stop_condition_triggered',
       reason,
@@ -356,6 +368,14 @@ export function createPiRunnerServer(config, deps = {}) {
       // synthesize an explicit llm_error event when it did not.
       turnHadOutput: false,
       turnAssistantUsage: null,
+      trace: createSessionTrace({
+        room,
+        nodeId,
+        backend,
+        protocol,
+        provider: opts.provider || backendCfg?.provider || '',
+        model: opts.model || backendCfg?.model || '',
+      }),
     };
 
     const handleSessionEvent = (ev) => {
@@ -458,6 +478,7 @@ export function createPiRunnerServer(config, deps = {}) {
           clearSessionStopTimer(state);
         }
 
+        recordSessionEvent(state.trace, ev);
         pushSessionEvent(state, 'pi_event', ev);
 
         if (state.status === 'running' && !state.stopTriggered) {
@@ -479,6 +500,7 @@ export function createPiRunnerServer(config, deps = {}) {
       clearSessionStopTimer(state);
       state.status = 'exited';
       state.pendingUiRequests.clear();
+      recordSessionEvent(state.trace, { type: 'session_exit', ...info });
       pushSessionEvent(state, 'session_exit', info);
     };
 
@@ -855,6 +877,19 @@ export function createPiRunnerServer(config, deps = {}) {
       );
     }
 
+    // ── Session Overview & Multi-Lane Timeline Console (`/pi/overview`) ──
+    if (method === 'GET' && (pathname === '/pi/overview' || pathname === '/pi/overview/' || pathname === '/pi/timeline' || pathname === '/pi/timeline/' || pathname === '/pi/traces')) {
+      const html = renderOverviewHtml({ standalonePreview: false });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+      });
+      res.end(html);
+      return;
+    }
+
     // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
     if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
       const html = renderAdminDashboardHtml();
@@ -1074,21 +1109,26 @@ export function createPiRunnerServer(config, deps = {}) {
         }
       }
 
-      // List active admin sessions (unified for Canvas & Management Console)
+      // List active admin sessions (unified for Canvas, Overview Timeline & Management Console)
       if (method === 'GET' && pathname === '/pi/admin/sessions') {
-        const list = Array.from(adminSessions.values()).map((s) => ({
-          room: s.room,
-          nodeId: s.nodeId,
-          backend: s.backend,
-          protocol: s.protocol,
-          status: s.status,
-          isolated: s.isolated,
-          turnCount: s.turnCount,
-          atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
-          pendingUiCount: s.pendingUiRequests.size,
-          lastActivityAt: s.lastActivityAt,
-          modifiedFiles: Array.from(s.modifiedFiles),
-        }));
+        const now = Date.now();
+        const list = Array.from(adminSessions.values()).map((s) =>
+          buildSessionOverviewItem(
+            s.trace,
+            {
+              backend: s.backend,
+              protocol: s.protocol,
+              status: s.status,
+              isolated: s.isolated,
+              turnCount: s.turnCount,
+              atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
+              pendingUiCount: s.pendingUiRequests.size,
+              lastActivityAt: s.lastActivityAt,
+              modifiedFiles: Array.from(s.modifiedFiles),
+            },
+            now
+          )
+        );
         return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
       }
 
@@ -1224,7 +1264,7 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       const adminMatch = pathname.match(
-        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input)$/
+        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input|trace)$/
       );
       if (!adminMatch) {
         return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
@@ -1311,6 +1351,34 @@ export function createPiRunnerServer(config, deps = {}) {
         }
         const afterSeq = parseAfterSeq(req, urlObj);
         return handleSseStream(req, res, resSession.session.subscribers, resSession.session.events, afterSeq);
+      }
+
+      if (method === 'GET' && action === 'trace') {
+        const session = adminSessions.get(key);
+        if (!session) {
+          return sendJson(
+            res,
+            404,
+            { ok: false, error: 'Session not found' },
+            config.corsOrigin
+          );
+        }
+        const trace = buildSessionTraceDetail(
+          session.trace,
+          {
+            backend: session.backend,
+            protocol: session.protocol,
+            status: session.status,
+            isolated: session.isolated,
+            turnCount: session.turnCount,
+            atlasMcpInjected: hasWorkspaceMcpConfig(session.workspaceDir),
+            pendingUiCount: session.pendingUiRequests.size,
+            lastActivityAt: session.lastActivityAt,
+            modifiedFiles: Array.from(session.modifiedFiles),
+          },
+          Date.now()
+        );
+        return sendJson(res, 200, { ok: true, trace }, config.corsOrigin);
       }
 
       if (method === 'GET' && action === 'state') {
@@ -1473,6 +1541,10 @@ export function createPiRunnerServer(config, deps = {}) {
           session.outputText = '';
           session.thinkingText = '';
           session.status = 'running';
+          if (body.provider || body.model) {
+            setTraceModel(session.trace, { provider: body.provider, model: body.model });
+          }
+          recordPrompt(session.trace, { kind: 'prompt', message: rawMsg });
 
           clearSessionStopTimer(session);
           if (stopCondition.maxDurationMs > 0) {
@@ -1521,6 +1593,7 @@ export function createPiRunnerServer(config, deps = {}) {
             return sendJson(res, 400, { ok: false, error: 'Missing non-empty `message`' }, config.corsOrigin);
           }
           const rpcType = action === 'steer' ? 'steer' : 'follow_up';
+          recordPrompt(session.trace, { kind: action, message });
           try {
             const rpcResp = await session.proc.sendCommand({ type: rpcType, message }, 15_000);
             return sendJson(res, 200, { ok: true, response: rpcResp }, config.corsOrigin);
@@ -1548,6 +1621,7 @@ export function createPiRunnerServer(config, deps = {}) {
           } else if (action === 'rename') {
             const name = String(body.name || '').trim();
             if (!name) return sendJson(res, 400, { ok: false, error: 'Missing `name`' }, config.corsOrigin);
+            setTraceTitle(resSession.session.trace, name);
             cmd = { type: 'set_session_name', name };
           } else {
             cmd = { type: 'export_html' };
@@ -1568,6 +1642,10 @@ export function createPiRunnerServer(config, deps = {}) {
           const results = {};
           try {
             if (typeof body.modelId === 'string' && body.modelId.trim() && (resSession.session.backend !== 'pi' || (typeof body.provider === 'string' && body.provider.trim()))) {
+              setTraceModel(resSession.session.trace, {
+                provider: typeof body.provider === 'string' ? body.provider.trim() : '',
+                model: body.modelId.trim(),
+              });
               results.model = await resSession.session.proc.sendCommand(
                 { type: 'set_model', provider: typeof body.provider === 'string' ? body.provider.trim() : '', modelId: body.modelId.trim() },
                 15_000
@@ -1617,6 +1695,7 @@ export function createPiRunnerServer(config, deps = {}) {
           try {
             const rpcResp = await session.proc.sendCommand({ type: 'abort' }, 10_000);
             session.status = 'idle';
+            recordSessionEvent(session.trace, { type: 'agent_settled' });
             return sendJson(res, 200, { ok: true, aborted: true, response: rpcResp }, config.corsOrigin);
           } catch (err) {
             return sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) }, config.corsOrigin);
