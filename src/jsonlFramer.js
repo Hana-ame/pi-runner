@@ -7,12 +7,19 @@
  * Unicode U+2028 / U+2029, which are valid inside JSON strings and would corrupt RPC frames.
  */
 
+export const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024; // 4 MB
+
 export class StrictLfJsonlDecoder {
-  constructor(onRecord, onParseError) {
+  constructor(onRecord, onParseError, opts = {}) {
     this.onRecord = onRecord;
     this.onParseError = onParseError;
+    this.maxLineBytes =
+      Number.isFinite(Number(opts.maxLineBytes)) && Number(opts.maxLineBytes) > 0
+        ? Math.floor(Number(opts.maxLineBytes))
+        : DEFAULT_MAX_LINE_BYTES;
     this.chunks = [];
     this.totalBytes = 0;
+    this.droppingLine = false;
   }
 
   push(chunk) {
@@ -20,11 +27,31 @@ export class StrictLfJsonlDecoder {
     let start = 0;
     for (let i = 0; i < buf.length; i++) {
       if (buf[i] === 0x0a) {
+        if (this.droppingLine) {
+          this.droppingLine = false;
+          this.chunks = [];
+          this.totalBytes = 0;
+          start = i + 1;
+          continue;
+        }
         const tail = buf.subarray(start, i);
+        const lineLen = this.totalBytes + tail.length;
+        if (lineLen > this.maxLineBytes) {
+          this.chunks = [];
+          this.totalBytes = 0;
+          if (this.onParseError) {
+            this.onParseError(
+              new Error(`JSONL line exceeded maxLineBytes limit (${this.maxLineBytes} bytes)`),
+              ''
+            );
+          }
+          start = i + 1;
+          continue;
+        }
         let lineBuf;
         if (this.chunks.length > 0) {
           this.chunks.push(tail);
-          lineBuf = Buffer.concat(this.chunks, this.totalBytes + tail.length);
+          lineBuf = Buffer.concat(this.chunks, lineLen);
           this.chunks = [];
           this.totalBytes = 0;
         } else {
@@ -38,14 +65,32 @@ export class StrictLfJsonlDecoder {
         start = i + 1;
       }
     }
-    if (start < buf.length) {
+    if (start < buf.length && !this.droppingLine) {
       const rem = buf.subarray(start);
-      this.chunks.push(rem);
-      this.totalBytes += rem.length;
+      if (this.totalBytes + rem.length > this.maxLineBytes) {
+        this.chunks = [];
+        this.totalBytes = 0;
+        this.droppingLine = true;
+        if (this.onParseError) {
+          this.onParseError(
+            new Error(`JSONL line exceeded maxLineBytes limit (${this.maxLineBytes} bytes)`),
+            ''
+          );
+        }
+      } else {
+        this.chunks.push(rem);
+        this.totalBytes += rem.length;
+      }
     }
   }
 
   flush() {
+    if (this.droppingLine) {
+      this.droppingLine = false;
+      this.chunks = [];
+      this.totalBytes = 0;
+      return;
+    }
     if (this.totalBytes === 0) return;
     let lineBuf = Buffer.concat(this.chunks, this.totalBytes);
     this.chunks = [];

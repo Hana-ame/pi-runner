@@ -1,14 +1,16 @@
 /**
  * @file src/workspaceTools.js
  * @description Zero-dependency workspace file browser, optimistic-locked file editor API,
- * Git status/diff/worktree inspector, bounded workspace exec, and host `~/.pi/agent/sessions` discovery.
+ * Git status/diff/worktree inspector, bounded async workspace exec, and host `~/.pi/agent/sessions` discovery.
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { buildHostCliChildEnv } from './sandbox.js';
+import { safeKillChild } from './platform.js';
 
 const MAX_PREVIEW_BYTES = 512 * 1024;
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;
@@ -20,29 +22,40 @@ function sha256Hex(buf) {
 }
 
 /**
+ * Walk up from `absPath` until an existing ancestor is found, canonicalize it
+ * with fs.realpathSync, then re-append the non-existing tail segments.
+ * @param {string} absPath Already-lexically-normalized absolute path.
+ * @returns {string|null} Canonical absolute path, or null if unresolvable.
+ */
+function realpathOfNearestExisting(absPath) {
+  const tail = [];
+  let current = absPath;
+  for (let depth = 0; depth < 256; depth += 1) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return null;
+}
+
+function resolveCanonicalRoot(workspaceRoot) {
+  const root = path.resolve(workspaceRoot);
+  return realpathOfNearestExisting(root) || root;
+}
+
+/**
  * Resolve a workspace-relative path, rejecting anything that escapes the
  * workspace root — including via symbolic links.
  *
- * SECURITY (symlink traversal / workspace escape):
- * A purely lexical `path.resolve` + prefix check is NOT sufficient. If the
- * workspace contains a symlink (e.g. `innocent.txt -> /etc/shadow`, or a
- * directory symlink to the host home), the resolved path still *looks* like
- * it lives under the root, but fs.readFile/fs.writeFile follow the link and
- * reach outside. Both read (secret disclosure) and write (host file
- * overwrite) are possible, so we must compare canonical real paths.
- *
- * Strategy:
- *  1. Lexical check first (cheap, rejects `../` traversal immediately).
- *  2. Canonicalize the root with fs.realpathSync (if it exists).
- *  3. Canonicalize the *deepest existing ancestor* of the target with
- *     fs.realpathSync, then re-append the not-yet-existing tail. This keeps
- *     the function usable for creating new files (whose final component does
- *     not exist yet) while still resolving every real symlink on the way.
- *  4. Re-check that the canonical target is inside the canonical root.
- *
  * @param {string} workspaceRoot Absolute workspace root.
  * @param {string} [relPath] Workspace-relative path (may be empty).
- * @returns {string|null} Safe absolute path, or null when it escapes.
+ * @returns {string|null} Safe canonical absolute path, or null when it escapes.
  */
 export function resolveSafeWorkspacePath(workspaceRoot, relPath = '') {
   const root = path.resolve(workspaceRoot);
@@ -54,15 +67,11 @@ export function resolveSafeWorkspacePath(workspaceRoot, relPath = '') {
     return null;
   }
 
-  // 2. Canonicalize the root. The root often does not exist yet on the very
-  //    first `file/create` of a fresh session, so fall back to the nearest
-  //    existing ancestor and re-append the remainder. If not even an ancestor
-  //    is resolvable we fail closed.
+  // 2. Canonicalize the root.
   const rootCanonical = realpathOfNearestExisting(root);
   if (rootCanonical === null) return null;
 
-  // 3. Canonicalize the target the same way. This resolves every real symlink
-  //    along the path while still supporting not-yet-created leaf files.
+  // 3. Canonicalize the target.
   const targetCanonical = realpathOfNearestExisting(resolved);
   if (targetCanonical === null) return null;
 
@@ -77,31 +86,8 @@ export function resolveSafeWorkspacePath(workspaceRoot, relPath = '') {
   return targetCanonical;
 }
 
-/**
- * Walk up from `absPath` until an existing ancestor is found, canonicalize it
- * with fs.realpathSync, then re-append the non-existing tail segments.
- * @param {string} absPath Already-lexically-normalized absolute path.
- * @returns {string|null} Canonical absolute path, or null if unresolvable.
- */
-function realpathOfNearestExisting(absPath) {
-  const tail = [];
-  let current = absPath;
-  // Bounded loop: path depth is finite; the guard avoids pathological input.
-  for (let depth = 0; depth < 256; depth += 1) {
-    try {
-      const real = fs.realpathSync(current);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return null; // reached filesystem root, no luck
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-  return null;
-}
-
 export function listWorkspaceFiles(workspaceRoot, relPath = '') {
+  const canonicalRoot = resolveCanonicalRoot(workspaceRoot);
   const target = resolveSafeWorkspacePath(workspaceRoot, relPath);
   if (!target) {
     return { ok: false, status: 403, error: 'Path escapes workspace root' };
@@ -119,7 +105,7 @@ export function listWorkspaceFiles(workspaceRoot, relPath = '') {
   for (const ent of rawEntries) {
     if (IGNORED_DIRS.has(ent.name)) continue;
     const full = path.join(target, ent.name);
-    const rel = path.relative(path.resolve(workspaceRoot), full).replace(/\\/g, '/');
+    const rel = path.relative(canonicalRoot, full).replace(/\\/g, '/');
     let size = 0;
     let mtimeMs = 0;
     try {
@@ -141,7 +127,7 @@ export function listWorkspaceFiles(workspaceRoot, relPath = '') {
     if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
-  return { ok: true, path: relPath || '.', workspaceDir: path.resolve(workspaceRoot), entries: entries.slice(0, 400) };
+  return { ok: true, path: relPath || '.', workspaceDir: canonicalRoot, entries: entries.slice(0, 400) };
 }
 
 export function readWorkspaceFilePreview(workspaceRoot, relPath) {
@@ -204,8 +190,9 @@ export function writeWorkspaceFile(workspaceRoot, relPath, content, opts = {}) {
   if (buf.length > MAX_WRITE_BYTES) {
     return { ok: false, status: 413, error: `File exceeds max write size (${MAX_WRITE_BYTES} bytes)` };
   }
+  const canonicalRoot = resolveCanonicalRoot(workspaceRoot);
   const target = resolveSafeWorkspacePath(workspaceRoot, relPath);
-  if (!target || target === path.resolve(workspaceRoot)) {
+  if (!target || target === canonicalRoot) {
     return { ok: false, status: 403, error: 'Path escapes workspace root' };
   }
 
@@ -248,8 +235,9 @@ export function createWorkspaceEntry(workspaceRoot, relPath, kind = 'file', init
   if (!relPath || typeof relPath !== 'string') {
     return { ok: false, status: 400, error: 'Missing `path`' };
   }
+  const canonicalRoot = resolveCanonicalRoot(workspaceRoot);
   const target = resolveSafeWorkspacePath(workspaceRoot, relPath);
-  if (!target || target === path.resolve(workspaceRoot)) {
+  if (!target || target === canonicalRoot) {
     return { ok: false, status: 403, error: 'Path escapes workspace root' };
   }
   if (fs.existsSync(target)) {
@@ -266,8 +254,9 @@ export function deleteWorkspaceFile(workspaceRoot, relPath) {
   if (!relPath || typeof relPath !== 'string') {
     return { ok: false, status: 400, error: 'Missing `path`' };
   }
+  const canonicalRoot = resolveCanonicalRoot(workspaceRoot);
   const target = resolveSafeWorkspacePath(workspaceRoot, relPath);
-  if (!target || target === path.resolve(workspaceRoot)) {
+  if (!target || target === canonicalRoot) {
     return { ok: false, status: 403, error: 'Path escapes workspace root' };
   }
   if (!fs.existsSync(target)) {
@@ -277,24 +266,102 @@ export function deleteWorkspaceFile(workspaceRoot, relPath) {
   return { ok: true, path: relPath, deleted: true };
 }
 
+function spawnBufferedAsync(cmd, args, { cwd, env, shell = false, timeoutMs = 30_000, maxBuffer = 2 * 1024 * 1024 }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd,
+        env,
+        shell,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({ status: null, signal: null, stdout: '', stderr: '', error: err });
+      return;
+    }
+
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    let overflowed = false;
+    let timedOut = false;
+
+    const finish = (status, signal, error = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(outChunks, outBytes).toString('utf8');
+      const stderr = Buffer.concat(errChunks, errBytes).toString('utf8');
+      resolve({
+        status,
+        signal,
+        stdout,
+        stderr,
+        error:
+          error ||
+          (timedOut
+            ? new Error(`Command timed out after ${timeoutMs}ms`)
+            : overflowed
+              ? new Error(`Command output exceeded maxBuffer (${maxBuffer} bytes)`)
+              : null),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      safeKillChild(child, 'SIGTERM');
+      const killTimer = setTimeout(() => safeKillChild(child, 'SIGKILL'), 1500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk) => {
+      if (outBytes + chunk.length > maxBuffer) {
+        overflowed = true;
+        safeKillChild(child, 'SIGTERM');
+        return;
+      }
+      outChunks.push(chunk);
+      outBytes += chunk.length;
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      if (errBytes + chunk.length > maxBuffer) {
+        overflowed = true;
+        safeKillChild(child, 'SIGTERM');
+        return;
+      }
+      errChunks.push(chunk);
+      errBytes += chunk.length;
+    });
+
+    child.on('error', (err) => finish(null, null, err));
+    child.on('close', (code, signal) => finish(code, signal, null));
+  });
+}
+
 /**
- * Bounded non-PTY command execution inside the workspace (Admin only, zero native node-pty dependency).
+ * Bounded non-PTY async command execution inside the workspace (Admin only, zero native node-pty dependency).
+ * Uses sanitized child env via `buildHostCliChildEnv` to prevent leaking host admin secrets.
  */
-export function runWorkspaceCommand(workspaceRoot, command, timeoutMs = 30_000) {
+export async function runWorkspaceCommand(workspaceRoot, command, timeoutMs = 30_000) {
   const cmdStr = String(command || '').trim();
   if (!cmdStr) {
     return { ok: false, status: 400, error: 'Missing non-empty `command`' };
   }
-  const root = path.resolve(workspaceRoot);
+  const root = resolveCanonicalRoot(workspaceRoot);
   fs.mkdirSync(root, { recursive: true });
   const clampedTimeout = Math.max(1000, Math.min(120_000, Number(timeoutMs) || 30_000));
-  const res = spawnSync(cmdStr, {
+  const res = await spawnBufferedAsync(cmdStr, [], {
     cwd: root,
+    env: buildHostCliChildEnv(process.env, root),
     shell: true,
-    encoding: 'utf8',
-    timeout: clampedTimeout,
+    timeoutMs: clampedTimeout,
     maxBuffer: 2 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
   });
   return {
     ok: !res.error && res.status === 0,
@@ -306,12 +373,13 @@ export function runWorkspaceCommand(workspaceRoot, command, timeoutMs = 30_000) 
   };
 }
 
-function runGit(cwd, args) {
-  const res = spawnSync('git', args, {
+async function runGit(cwd, args) {
+  const res = await spawnBufferedAsync('git', args, {
     cwd,
-    encoding: 'utf8',
-    timeout: 5000,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    env: buildHostCliChildEnv(process.env, cwd),
+    shell: false,
+    timeoutMs: 5000,
+    maxBuffer: 2 * 1024 * 1024,
   });
   return {
     ok: !res.error && res.status === 0,
@@ -320,25 +388,28 @@ function runGit(cwd, args) {
   };
 }
 
-export function inspectWorkspaceGit(workspaceRoot, filePath = '') {
-  const root = path.resolve(workspaceRoot);
+export async function inspectWorkspaceGit(workspaceRoot, filePath = '') {
+  const root = resolveCanonicalRoot(workspaceRoot);
   if (!fs.existsSync(root)) {
     return { ok: true, isGitRepo: false, branch: '', status: [], diffStat: '', diff: '', worktrees: [] };
   }
-  const check = runGit(root, ['rev-parse', '--is-inside-work-tree']);
+  const check = await runGit(root, ['rev-parse', '--is-inside-work-tree']);
   if (!check.ok || check.stdout.trim() !== 'true') {
     return { ok: true, isGitRepo: false, branch: '', status: [], diffStat: '', diff: '', worktrees: [] };
   }
 
-  const branchRes = runGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  const statusRes = runGit(root, ['status', '--short']);
-  const diffStatRes = runGit(root, ['diff', '--stat']);
   const diffArgs = ['diff'];
   if (filePath && resolveSafeWorkspacePath(root, filePath)) {
     diffArgs.push('--', filePath);
   }
-  const diffRes = runGit(root, diffArgs);
-  const wtRes = runGit(root, ['worktree', 'list', '--porcelain']);
+
+  const [branchRes, statusRes, diffStatRes, diffRes, wtRes] = await Promise.all([
+    runGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGit(root, ['status', '--short']),
+    runGit(root, ['diff', '--stat']),
+    runGit(root, diffArgs),
+    runGit(root, ['worktree', 'list', '--porcelain']),
+  ]);
 
   const worktrees = [];
   if (wtRes.ok) {
@@ -405,11 +476,10 @@ export function listHostPiSessions(piAgentDir) {
   return { ok: true, sessionsRoot, sessions: found.slice(0, 100) };
 }
 
-
 /**
  * Reads the committed Git HEAD version of a file for Monaco DiffEditor original model.
  */
-export function readGitHeadFile(workspaceRoot, relPath) {
+export async function readGitHeadFile(workspaceRoot, relPath) {
   if (!relPath || typeof relPath !== 'string') {
     return { ok: false, status: 400, error: 'Missing `path` query parameter' };
   }
@@ -417,9 +487,9 @@ export function readGitHeadFile(workspaceRoot, relPath) {
   if (!target) {
     return { ok: false, status: 403, error: 'Path escapes workspace root' };
   }
-  const root = path.resolve(workspaceRoot);
-  const gitRel = path.relative(root, target).replace(/\\/g, '/');
-  const res = runGit(root, ['show', `HEAD:${gitRel}`]);
+  const canonicalRoot = resolveCanonicalRoot(workspaceRoot);
+  const gitRel = path.relative(canonicalRoot, target).replace(/\\/g, '/');
+  const res = await runGit(canonicalRoot, ['show', `HEAD:${gitRel}`]);
   if (!res.ok) {
     return { ok: true, existsInHead: false, path: relPath, content: '' };
   }

@@ -7,7 +7,21 @@
 
 const MAX_SEGMENTS = 600;
 const MAX_ENTRIES = 400;
+const MAX_OPEN_TOOLS = 200;
+const MAX_TEXT_CHARS = 256 * 1024; // 256 KB upper bound per buffered/stored text field
 const MIN_IDLE_ENTRY_MS = 1000;
+
+function appendBounded(current, delta, maxChars = MAX_TEXT_CHARS) {
+  const next = current + delta;
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+function clampText(str, maxChars = MAX_TEXT_CHARS) {
+  const s = String(str ?? '');
+  if (s.length <= maxChars) return s;
+  return s.slice(s.length - maxChars);
+}
 
 function truncate(str, maxLen = 220) {
   const s = String(str ?? '').replace(/\s+/g, ' ').trim();
@@ -152,6 +166,9 @@ function pushSegment(trace, seg) {
 }
 
 function pushEntry(trace, entry) {
+  if (typeof entry.text === 'string' && entry.text.length > MAX_TEXT_CHARS) {
+    entry.text = clampText(entry.text, MAX_TEXT_CHARS);
+  }
   trace.entries.push(entry);
   if (trace.entries.length > MAX_ENTRIES) {
     trace.entries.shift();
@@ -225,7 +242,7 @@ function startModelSpan(trace, ts) {
 function flushAssistantSegmentAndEntry(trace, ts, opts = {}) {
   const seg = trace.openModelSeg;
   trace.openModelSeg = null;
-  const text = trace.pendingAssistantText.trim();
+  const text = clampText(trace.pendingAssistantText.trim(), MAX_TEXT_CHARS);
   const thinking = trace.pendingAssistantThinking.trim();
   const startMs = seg?.startMs ?? trace.pendingAssistantStartMs ?? ts;
   const endMs = Math.max(startMs, ts);
@@ -372,11 +389,20 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
   if (!trace || !ev || typeof ev !== 'object') return;
   trace.lastActivityAt = ts;
 
+  // P1-12: In terminal passthrough mode, never accumulate unbounded raw terminal output into trace
+  if (ev.type === 'terminal_data' || trace.protocol === 'terminal' || ev.protocol === 'terminal') {
+    if (ev.type === 'session_exit') {
+      closeAllOpenTools(trace, ts, 'session exited');
+      startIdleSpan(trace, ts, '会话已退出');
+    }
+    return;
+  }
+
   const textDelta = extractTextFromEvent(ev);
   if (textDelta) {
     closeIdleSpan(trace, ts);
     if (!trace.openModelSeg) startModelSpan(trace, ts);
-    trace.pendingAssistantText += textDelta;
+    trace.pendingAssistantText = appendBounded(trace.pendingAssistantText, textDelta, MAX_TEXT_CHARS);
     return;
   }
 
@@ -384,13 +410,12 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
   if (thinkDelta) {
     closeIdleSpan(trace, ts);
     if (!trace.openModelSeg) startModelSpan(trace, ts);
-    trace.pendingAssistantThinking += thinkDelta;
+    trace.pendingAssistantThinking = appendBounded(trace.pendingAssistantThinking, thinkDelta, MAX_TEXT_CHARS);
     return;
   }
 
   if (ev.type === 'tool_execution_start') {
     closeIdleSpan(trace, ts);
-    // Flush preceding model thinking/response before tool runs
     if (trace.openModelSeg || trace.pendingAssistantText || trace.pendingAssistantThinking) {
       flushAssistantSegmentAndEntry(trace, ts, { isToolOnly: true });
     }
@@ -430,6 +455,13 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
       entryId,
     };
 
+    // Enforce hard upper bound on openTools Map to prevent memory leak on unmatched tool starts
+    if (trace.openTools.size >= MAX_OPEN_TOOLS) {
+      const oldestKey = trace.openTools.keys().next().value;
+      if (oldestKey !== undefined) {
+        trace.openTools.delete(oldestKey);
+      }
+    }
     trace.openTools.set(toolKey, { seg, entry, toolName });
     return;
   }
@@ -439,7 +471,6 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
     const explicitKey = ev.toolCallId || ev.callId || ev.id ? String(ev.toolCallId || ev.callId || ev.id) : '';
     let matchedKey = explicitKey && trace.openTools.has(explicitKey) ? explicitKey : null;
     if (!matchedKey) {
-      // Fallback: match the oldest open tool with same name (or oldest open tool)
       for (const [k, v] of trace.openTools.entries()) {
         if (v.toolName === toolName) {
           matchedKey = k;
@@ -499,7 +530,6 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
       });
     }
 
-    // If no more tools running, model resumes reasoning
     if (trace.openTools.size === 0) {
       startModelSpan(trace, ts + 1);
     }
@@ -522,16 +552,15 @@ export function recordSessionEvent(trace, ev, ts = Date.now()) {
       trace.usage.costUsd += norm.costUsd;
     }
 
-    // Fallback text if backend sent full message at message_end without deltas
     if (!trace.pendingAssistantText && msg.role === 'assistant') {
       if (typeof msg.content === 'string') {
-        trace.pendingAssistantText = msg.content;
+        trace.pendingAssistantText = clampText(msg.content, MAX_TEXT_CHARS);
       } else if (Array.isArray(msg.content)) {
         const joined = msg.content
           .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
           .map((p) => p.text)
           .join('\n');
-        if (joined) trace.pendingAssistantText = joined;
+        if (joined) trace.pendingAssistantText = clampText(joined, MAX_TEXT_CHARS);
       }
     }
 

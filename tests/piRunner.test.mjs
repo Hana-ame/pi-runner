@@ -134,6 +134,7 @@ test('Public Restricted Mode enforces authoritative blueprint policy, input whit
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'admin-secret-key',
+    PI_PUBLIC_ENABLED: 'true',
     PI_SANDBOX_MODE: 'direct',
     ATLAS_BASE_URL: 'http://atlas.local',
   });
@@ -349,7 +350,7 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
 
   const config = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'strict-pi-admin',
+    PI_ADMIN_KEY: 'strict-pi-admin-key-020',
     ATLAS_AGENT_API_KEY: 'separate-atlas-key',
     ATLAS_BASE_URL: 'http://127.0.0.1:8787',
     PI_SANDBOX_MODE: 'direct',
@@ -367,14 +368,18 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'strict-pi-admin' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'strict-pi-admin-key-020' };
 
   try {
-    // Health reports piInstalled=false & install hint
+    // Health returns minimal status only (P1-6); detailed probe is behind /pi/admin/backends
     const health = await fetch(`${base}/pi/health`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.piInstalled, false);
-    assert.equal(health.elyfnInstallPath, '/setup/install-pi?async=1');
+    assert.equal(health.service, 'pi-runner');
+    assert.equal(health.piPath, undefined);
+    assert.equal(health.version, undefined);
+    const be = await fetch(`${base}/pi/admin/backends`, { headers: adminHeaders }).then((r) => r.json());
+    assert.equal(be.ok, true);
+    assert.equal(be.backends.pi.installed, false);
 
     // Manual MCP injection writes .pi/mcp.json with AGENT_API_KEY only (no PI_ADMIN_KEY)
     const mcpOn = await fetch(`${base}/pi/admin/main/node-mcp/mcp`, {
@@ -401,7 +406,7 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
     await new Promise((r) => setTimeout(r, 120));
 
     const st = await fetch(`${base}/pi/admin/main/node-mcp/state`, {
-      headers: { 'X-Pi-Admin-Key': 'strict-pi-admin' },
+      headers: { 'X-Pi-Admin-Key': 'strict-pi-admin-key-020' },
     }).then((r) => r.json());
     assert.equal(st.atlasMcpInjected, true);
     assert.equal(st.pendingUiRequests.length, 0);
@@ -413,7 +418,7 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
     assert.match(uiResp.headers.get('content-type') || '', /text\/html/);
     const uiHtml = await uiResp.text();
     assert.match(uiHtml, /Pi Session/);
-    assert.equal(uiHtml.includes('strict-pi-admin'), false);
+    assert.equal(uiHtml.includes('strict-pi-admin-key-020'), false);
 
     const msgs = await fetch(`${base}/pi/admin/main/node-mcp/messages`, { headers: adminHeaders }).then((r) => r.json());
     assert.equal(msgs.ok, true);
@@ -505,7 +510,7 @@ test('v0.4.0: workspace files/preview/git, host-sessions, rename/export, Last-Ev
   const config = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
     PI_CODING_AGENT_DIR: hostPiDir,
-    PI_ADMIN_KEY: 'v040-admin-key',
+    PI_ADMIN_KEY: 'v040-admin-key-12345',
     PI_FRAME_ANCESTORS: "'self' http://localhost:8080",
     PI_SANDBOX_MODE: 'direct',
   });
@@ -521,7 +526,7 @@ test('v0.4.0: workspace files/preview/git, host-sessions, rename/export, Last-Ev
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v040-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v040-admin-key-12345' };
 
   try {
     // 1. Single-session HTML includes CSP frame-ancestors header
@@ -602,14 +607,14 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v050-'));
   const config = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v050-admin-key',
+    PI_ADMIN_KEY: 'v050-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
   });
   const { server, closeAll } = createPiRunnerServer(config);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v050-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v050-admin-key-12345' };
 
   try {
     // 1. Standalone editor HTML served at separate path /pi/editor/:room/:nodeId
@@ -620,7 +625,7 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
     assert.match(edHtml, /Workspace Editor/);
     assert.match(edHtml, /monaco-editor/);
     assert.match(edHtml, /vscode:\/\//);
-    assert.equal(edHtml.includes('v050-admin-key'), false);
+    assert.equal(edHtml.includes('v050-admin-key-12345'), false);
 
     // 2. Create, read, update with ETag, trigger 409 conflict, force save, delete
     const created = await fetch(`${base}/pi/admin/main/agent-ed/file/create`, {
@@ -667,7 +672,7 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
     // Delete file
     const del = await fetch(`${base}/pi/admin/main/agent-ed/file?path=src/app.txt`, {
       method: 'DELETE',
-      headers: { 'X-Pi-Admin-Key': 'v050-admin-key' },
+      headers: { 'X-Pi-Admin-Key': 'v050-admin-key-12345' },
     }).then((r) => r.json());
     assert.equal(del.ok, true);
     assert.equal(del.deleted, true);
@@ -702,41 +707,45 @@ test('v0.7.1: SMS-OTP-style progressive IP lockout on repeated failed admin auth
   assert.equal(guard.checkLocked('1.2.3.4', t0 + 71_000).locked, false);
 });
 
-test('SECURITY: X-Forwarded-For spoofing must not bypass the IP lockout', async () => {
+test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout (P1-3)', async () => {
   const { getClientIp, createAuthFailureGuard } = await import('../src/auth.js');
-  const req = (headers, socketIp = '10.0.0.5') => ({ headers, socket: { remoteAddress: socketIp } });
+  const req = (headers, socketIp = '127.0.0.1') => ({ headers, socket: { remoteAddress: socketIp } });
 
-  // --- Trust order: X-Real-IP (Nginx $remote_addr) wins over forgeable XFF ---
+  // --- Untrusted peer or trustProxyHops=0 must ignore BOTH X-Real-IP and XFF ---
   assert.equal(
-    getClientIp(req({ 'x-real-ip': '203.0.113.7' })),
-    '203.0.113.7',
-    'X-Real-IP must be the primary source'
+    getClientIp(req({ 'x-real-ip': '203.0.113.7', 'x-forwarded-for': '1.1.1.1' }, '10.0.0.5'), { trustProxyHops: 1 }),
+    '10.0.0.5',
+    'untrusted socket peer must ignore X-Real-IP and XFF'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-real-ip': '203.0.113.7', 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 0 }),
+    '127.0.0.1',
+    'trustProxyHops=0 must ignore X-Real-IP and XFF even from loopback'
   );
 
-  // An attacker appends 1.1.1.1; Nginx appends the real peer after it.
-  // Old buggy code returned "1.1.1.1" (index 0) — attacker-controlled.
+  // --- Trusted proxy (loopback or allowlisted) + trustProxyHops > 0 ---
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '203.0.113.7' })),
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    '203.0.113.7',
+    'X-Real-IP must be trusted from loopback proxy when trustProxyHops > 0'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '10.0.0.5'), { trustProxyHops: 1, trustedProxies: ['10.0.0.5'] }),
+    '203.0.113.7',
+    'X-Real-IP must be trusted from explicitly allowlisted proxy IP'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
     '203.0.113.7',
     'forged XFF leftmost entry must not win over X-Real-IP'
   );
-
-  // With no vouched-for header (hops=0), refuse to guess from XFF at all
-  // and fall back to the socket address, which the proxy layer controls.
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' })),
-    '10.0.0.5',
-    'with trustProxyHops=0, unvouched XFF must not be trusted (fall back to socket)'
-  );
-
-  // --- trustProxyHops: walk back from the right, never index 0 ---
-  assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }), { trustProxyHops: 1 }),
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
     '203.0.113.7',
     'hops=1 must take the rightmost entry'
   );
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 198.51.100.9' }), { trustProxyHops: 2 }),
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 198.51.100.9' }, '127.0.0.1'), { trustProxyHops: 2 }),
     '203.0.113.7',
     'hops=2 must take the 2nd-from-right entry'
   );
@@ -748,13 +757,13 @@ test('SECURITY: X-Forwarded-For spoofing must not bypass the IP lockout', async 
     'IPv4-mapped IPv6 must be normalized so a dual-stack client cannot double its free attempts'
   );
 
-  // --- Regression: the actual attack. Rotate XFF index 0 per attempt. ---
-  // Before the fix this produced 10 distinct keys => zero lockouts.
+  // --- Regression: rotating XFF index 0 per attempt still hits lockout ---
   const guard = createAuthFailureGuard({ maxFreeAttempts: 3 });
   let lockedCount = 0;
   for (let i = 1; i <= 10; i += 1) {
     const ip = getClientIp(
-      req({ 'x-forwarded-for': `1.1.1.${i}, 203.0.113.7`, 'x-real-ip': '203.0.113.7' })
+      req({ 'x-forwarded-for': `1.1.1.${i}, 203.0.113.7`, 'x-real-ip': '203.0.113.7' }, '127.0.0.1'),
+      { trustProxyHops: 1 }
     );
     const state = guard.checkLocked(ip);
     if (!state.locked) guard.recordFailure(ip);
@@ -949,7 +958,7 @@ rl.on('line', (line) => {
 
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v081-admin-key',
+    PI_ADMIN_KEY: 'v081-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockAgyPath,
     PI_DEFAULT_BACKEND: 'pi',
@@ -958,14 +967,17 @@ rl.on('line', (line) => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v081-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v081-admin-key-12345' };
 
   try {
-    // 1) Health check
+    // 1) Minimal Health check + authenticated backend probe
     const health = await fetch(`${base}/pi/health`).then((r) => r.json());
     assert.equal(health.ok, true);
-    assert.equal(health.version, '1.2.0');
-    assert.equal(health.agyInstalled, true);
+    assert.equal(health.service, 'pi-runner');
+    assert.equal(health.agyPath, undefined);
+    const beStatus = await fetch(`${base}/pi/admin/backends`, { headers: adminHeaders }).then((r) => r.json());
+    assert.equal(beStatus.ok, true);
+    assert.equal(beStatus.backends.agy.installed, true);
 
     // 2) Persistent stream-json session: turn 1 + turn 2 on same child process
     const p1 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/prompt`, {
@@ -979,7 +991,7 @@ rl.on('line', (line) => {
 
     await new Promise((r) => setTimeout(r, 250));
     const st1 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/state`, {
-      headers: { 'X-Pi-Admin-Key': 'v081-admin-key' },
+      headers: { 'X-Pi-Admin-Key': 'v081-admin-key-12345' },
     }).then((r) => r.json());
     assert.equal(st1.backend, 'agy');
     assert.equal(st1.status, 'idle');
@@ -997,7 +1009,7 @@ rl.on('line', (line) => {
     assert.equal(p2.ok, true);
     await new Promise((r) => setTimeout(r, 250));
     const st2 = await fetch(`${base}/pi/admin/sessions/demo/agy-rpc/state`, {
-      headers: { 'X-Pi-Admin-Key': 'v081-admin-key' },
+      headers: { 'X-Pi-Admin-Key': 'v081-admin-key-12345' },
     }).then((r) => r.json());
     assert.equal(st2.status, 'idle');
     assert.equal(st2.state?.conversationId, 'conv-agy-stream-001');
@@ -1148,7 +1160,7 @@ rl.on('line', (line) => {
 
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v090-admin-key',
+    PI_ADMIN_KEY: 'v090-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     CODEBUDDY_PATH: mockCodebuddy,
     QODER_PATH: mockQoder,
@@ -1160,11 +1172,11 @@ rl.on('line', (line) => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v090-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v090-admin-key-12345' };
 
   try {
     // 1) GET /pi/admin/backends lists all 6 backends
-    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key-12345' } }).then((r) => r.json());
     assert.equal(bList.ok, true);
     assert.equal(bList.backends.codebuddy.installed, true);
     assert.equal(bList.backends.qoder.installed, true);
@@ -1182,7 +1194,7 @@ rl.on('line', (line) => {
     assert.equal(cbPrompt.ok, true);
     assert.equal(cbPrompt.backend, 'codebuddy');
     await new Promise((r) => setTimeout(r, 250));
-    const cbState = await fetch(`${base}/pi/admin/sessions/demo/cb-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    const cbState = await fetch(`${base}/pi/admin/sessions/demo/cb-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key-12345' } }).then((r) => r.json());
     assert.equal(cbState.backend, 'codebuddy');
     assert.equal(cbState.status, 'idle');
     assert.ok(cbState.modifiedFiles.includes('src/codebuddy.ts'));
@@ -1215,7 +1227,7 @@ rl.on('line', (line) => {
     assert.equal(dshPrompt.ok, true);
     assert.equal(dshPrompt.backend, 'dsh');
     await new Promise((r) => setTimeout(r, 200));
-    const dshWait = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    const dshWait = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key-12345' } }).then((r) => r.json());
     assert.equal(dshWait.pendingUiRequests.length, 1);
     const permId = dshWait.pendingUiRequests[0].id;
     const uiRes = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/ui-response`, {
@@ -1225,7 +1237,7 @@ rl.on('line', (line) => {
     }).then((r) => r.json());
     assert.equal(uiRes.ok, true);
     await new Promise((r) => setTimeout(r, 250));
-    const dshDone = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    const dshDone = await fetch(`${base}/pi/admin/sessions/demo/dsh-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key-12345' } }).then((r) => r.json());
     assert.equal(dshDone.status, 'idle');
     assert.equal(dshDone.state?.sessionId, 'dsh-acp-001');
     assert.ok(dshDone.modifiedFiles.includes('src/dsh.ts'));
@@ -1239,7 +1251,7 @@ rl.on('line', (line) => {
     assert.equal(zPrompt.ok, true);
     assert.equal(zPrompt.backend, 'zcode');
     await new Promise((r) => setTimeout(r, 250));
-    const zDone = await fetch(`${base}/pi/admin/sessions/demo/zcode-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key' } }).then((r) => r.json());
+    const zDone = await fetch(`${base}/pi/admin/sessions/demo/zcode-1/state`, { headers: { 'X-Pi-Admin-Key': 'v090-admin-key-12345' } }).then((r) => r.json());
     assert.equal(zDone.backend, 'zcode');
     assert.equal(zDone.status, 'idle');
     assert.equal(zDone.state?.sessionId, 'zcode-app-001');
@@ -1295,7 +1307,7 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
 
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v100-admin-key',
+    PI_ADMIN_KEY: 'v100-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockAgy,
     QODER_PATH: mockQoder,
@@ -1304,7 +1316,7 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v100-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v100-admin-key-12345' };
 
   try {
     // 1) Standalone Management Console HTML (zero embedded secrets)
@@ -1312,7 +1324,7 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
     assert.equal(uiRes.status, 200);
     const uiHtml = await uiRes.text();
     assert.match(uiHtml, /Agent Gateway 管理台/);
-    assert.ok(!uiHtml.includes('v100-admin-key'), 'Admin UI HTML must never embed PI_ADMIN_KEY');
+    assert.ok(!uiHtml.includes('v100-admin-key-12345'), 'Admin UI HTML must never embed PI_ADMIN_KEY');
 
     // 2) Auto-probe detects agy & qoder + available protocols
     const probe = await fetch(`${base}/pi/admin/backends/probe`, {
@@ -1354,7 +1366,7 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
     assert.equal(pAgy.backend, 'agy');
     assert.equal(pAgy.protocol, 'acp');
     await new Promise((r) => setTimeout(r, 250));
-    const stAgy = await fetch(`${base}/pi/admin/sessions/mgmt/n1/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    const stAgy = await fetch(`${base}/pi/admin/sessions/mgmt/n1/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key-12345' } }).then((r) => r.json());
     assert.equal(stAgy.protocol, 'acp');
     assert.equal(stAgy.outputText, 'AGY_OVER_ACP_OK');
 
@@ -1367,11 +1379,11 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
     assert.equal(pQ.ok, true);
     assert.equal(pQ.protocol, 'oneshot-json');
     await new Promise((r) => setTimeout(r, 250));
-    const stQ = await fetch(`${base}/pi/admin/sessions/mgmt/n2/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    const stQ = await fetch(`${base}/pi/admin/sessions/mgmt/n2/state`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key-12345' } }).then((r) => r.json());
     assert.equal(stQ.outputText, 'QODER_ONESHOT:hello-one');
 
     // 6) GET /pi/admin/sessions lists both active sessions with backend & protocol
-    const sList = await fetch(`${base}/pi/admin/sessions`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key' } }).then((r) => r.json());
+    const sList = await fetch(`${base}/pi/admin/sessions`, { headers: { 'X-Pi-Admin-Key': 'v100-admin-key-12345' } }).then((r) => r.json());
     assert.equal(sList.ok, true);
     assert.equal(sList.sessions.length, 2);
   } finally {
@@ -1441,7 +1453,7 @@ rl.on('line', (line) => {
 
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v110-admin-key',
+    PI_ADMIN_KEY: 'v110-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     CLAUDE_PATH: makeMockAcp('claude', '-p'),
     CODEX_PATH: makeMockAcp('codex', 'app-server'),
@@ -1454,10 +1466,10 @@ rl.on('line', (line) => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v110-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v110-admin-key-12345' };
 
   try {
-    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v110-admin-key' } }).then((r) => r.json());
+    const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v110-admin-key-12345' } }).then((r) => r.json());
     assert.equal(Object.keys(bList.backends).length, 12);
     for (const id of ['claude', 'codex', 'muse', 'opencode', 'cursor', 'kiro']) {
       assert.equal(bList.backends[id].installed, true, `${id} should be detected`);
@@ -1483,7 +1495,7 @@ rl.on('line', (line) => {
     await new Promise((r) => setTimeout(r, 350));
     for (const c of checks) {
       const st = await fetch(`${base}/pi/admin/sessions/u12/${c.id}/state`, {
-        headers: { 'X-Pi-Admin-Key': 'v110-admin-key' },
+        headers: { 'X-Pi-Admin-Key': 'v110-admin-key-12345' },
       }).then((r) => r.json());
       assert.equal(st.outputText, c.expect, `${c.id} output mismatch`);
     }
@@ -1555,7 +1567,7 @@ rl.on('line', (line) => {
 
   const cfg = loadConfig({
     PI_RUNNER_DATA_DIR: tmpDir,
-    PI_ADMIN_KEY: 'v120-admin-key',
+    PI_ADMIN_KEY: 'v120-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockTty,
     AGY_PROTOCOL: 'terminal',
@@ -1564,14 +1576,14 @@ rl.on('line', (line) => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
-  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v120-admin-key' };
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': 'v120-admin-key-12345' };
 
   try {
     const htmlRes = await fetch(`${base}/pi/terminal/win/t1`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /Terminal 透传/);
-    assert.ok(!html.includes('v120-admin-key'));
+    assert.ok(!html.includes('v120-admin-key-12345'));
 
     const inpRes = await fetch(`${base}/pi/admin/sessions/win/t1/terminal-input`, {
       method: 'POST',
@@ -1582,13 +1594,125 @@ rl.on('line', (line) => {
 
     await new Promise((r) => setTimeout(r, 350));
     const st = await fetch(`${base}/pi/admin/sessions/win/t1/state`, {
-      headers: { 'X-Pi-Admin-Key': 'v120-admin-key' },
+      headers: { 'X-Pi-Admin-Key': 'v120-admin-key-12345' },
     }).then((r) => r.json());
     assert.equal(st.protocol, 'terminal');
     assert.match(st.outputText, /READY>/);
     assert.match(st.outputText, /ECHO:hello-terminal/);
   } finally {
     await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('SECURITY & RELIABILITY: fail-closed key enforcement, P0-1/P0-2/P1/P2 hardening', async () => {
+  const { validateAdminKey } = await import('../src/config.js');
+  const { buildPiSpawnSpec, resolveGuestToolsArg } = await import('../src/sandbox.js');
+  const { quoteWinArg, resolveCrossPlatformSpawn } = await import('../src/platform.js');
+
+  // Core: validateAdminKey rejects empty, placeholder change-me-*, and < 16 chars
+  assert.equal(validateAdminKey('').ok, false);
+  assert.equal(validateAdminKey('short-key-123').ok, false);
+  assert.equal(validateAdminKey('change-me-1234567890').ok, false);
+  assert.equal(validateAdminKey('Change-Me-Super-Secret').ok, false);
+  assert.equal(validateAdminKey('strong-random-key-123456').ok, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-hardening-'));
+  try {
+    // Core: createPiRunnerServer fails closed without strong key unless allowTestKey: true
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: '' })), /PI_ADMIN_KEY/);
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'change-me-super-secret' })), /placeholder/i);
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'too-short' })), /at least 16/);
+
+    // Core: PI_PUBLIC_ENABLED defaults to false; CORS defaults to ''
+    const defaultCfg = loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'valid-strong-admin-key-1234' });
+    assert.equal(defaultCfg.publicEnabled, false);
+    assert.equal(defaultCfg.corsOrigin, '');
+
+    // P0-1: degraded direct guest mode MUST force --tools '' (none), never readonly
+    assert.equal(resolveGuestToolsArg('readonly', { isolated: 'direct' }), '');
+    const directSpec = buildPiSpawnSpec({
+      config: { ...defaultCfg, sandboxMode: 'direct', bwrapPath: '/nonexistent/bwrap' },
+      mode: 'public',
+      workspaceDir: path.join(tmpDir, 'ws-pub'),
+      toolProfile: 'readonly',
+    });
+    assert.equal(directSpec.isolated, 'direct');
+    const toolsIdx = directSpec.args.indexOf('--tools');
+    assert.ok(toolsIdx >= 0);
+    assert.equal(directSpec.args[toolsIdx + 1], '');
+
+    // P0-2: quoteWinArg strips CR/LF and escapes % and !
+    const quoted = quoteWinArg('hello\r\n%PATH%!VAR!');
+    assert.ok(!quoted.includes('\r') && !quoted.includes('\n'));
+    assert.ok(quoted.includes('"^%"'));
+    assert.ok(quoted.includes('"^!"'));
+
+    // P0-2: Windows .cmd shim resolves to Node entry with shell: false
+    const fakeShimDir = path.join(tmpDir, 'win-bin');
+    const fakePkgDir = path.join(fakeShimDir, 'node_modules', 'demo');
+    fs.mkdirSync(fakePkgDir, { recursive: true });
+    const fakeEntry = path.join(fakePkgDir, 'cli.mjs');
+    fs.writeFileSync(fakeEntry, 'console.log("ok");\n', 'utf8');
+    const fakeCmd = path.join(fakeShimDir, 'demo-cli.cmd');
+    fs.writeFileSync(fakeCmd, '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\demo\\cli.mjs" %*\r\n', 'utf8');
+    const resolvedWin = resolveCrossPlatformSpawn(fakeCmd, ['--version'], { platform: 'win32' });
+    assert.equal(resolvedWin.shell, false);
+    assert.equal(resolvedWin.cmd, process.execPath);
+    assert.equal(resolvedWin.args[0], fakeEntry);
+
+    // P1-11: StrictLfJsonlDecoder enforces maxLineBytes limit
+    const parseErrs = [];
+    const dec = new StrictLfJsonlDecoder(() => {}, (err) => parseErrs.push(err), { maxLineBytes: 32 });
+    dec.push('{"big":"' + 'a'.repeat(100) + '"}\n{"ok":true}\n');
+    assert.equal(parseErrs.length, 1);
+    assert.match(parseErrs[0].message, /maxLineBytes/);
+
+    // P1-1, P1-2, P1-5, P1-6, P2: Live server checks
+    const srvCfg = loadConfig({
+      PI_RUNNER_DATA_DIR: tmpDir,
+      PI_ADMIN_KEY: 'valid-strong-admin-key-1234',
+      PI_ALLOWED_HOSTS: 'example.com,2001:db8::1',
+    });
+    const { server, closeAll } = createPiRunnerServer(srvCfg);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      // Public run disabled by default
+      const pubOff = await fetch(`${base}/pi/public/r1/n1/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputs: { prompt: 'hi' } }),
+      });
+      assert.equal(pubOff.status, 403);
+
+      // Strict CSP on HTML UIs + no adminKey in terminalUi URL
+      const termResp = await fetch(`${base}/pi/terminal/r1/n1`);
+      assert.equal(termResp.status, 200);
+      const csp = termResp.headers.get('content-security-policy') || '';
+      assert.match(csp, /default-src 'self'/);
+      assert.match(csp, /object-src 'none'/);
+      assert.match(csp, /base-uri 'none'/);
+      assert.equal(termResp.headers.get('x-content-type-options'), 'nosniff');
+      const termHtml = await termResp.text();
+      assert.ok(!termHtml.includes('adminKey='), 'terminalUi must never pass adminKey in URL');
+      assert.ok(termHtml.includes('atlas-pi-admin-key'));
+
+      // Default CORS is empty (no Access-Control-Allow-Origin: *)
+      const healthResp = await fetch(`${base}/pi/health`);
+      assert.equal(healthResp.headers.get('access-control-allow-origin'), null);
+
+      // P1-5: IPv6 Host header allowed & disallowed Host rejected
+      const ipv6Res = await fetch(`${base}/pi/health`, { headers: { Host: '[2001:db8::1]:4000' } });
+      assert.equal(ipv6Res.status, 200);
+      const badHostRes = await fetch(`${base}/pi/health`, { headers: { Host: 'evil.attacker.com' } });
+      assert.equal(badHostRes.status, 403);
+    } finally {
+      await closeAll();
+    }
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,8 +1,8 @@
 /**
  * @file src/terminalUi.js
  * @description Standalone zero-dependency Web Terminal Passthrough page (`/pi/terminal/:room/:nodeId`).
- * Connects via existing Admin SSE (`/pi/admin/sessions/:room/:nodeId/stream`) and sends raw
- * stdin keystrokes/lines via `POST /pi/admin/sessions/:room/:nodeId/terminal-input`.
+ * Connects via fetch() + `X-Pi-Admin-Key` header + ReadableStream SSE parser (`/pi/admin/:room/:nodeId/stream`)
+ * and sends raw stdin keystrokes/lines via `POST /pi/admin/:room/:nodeId/terminal-input`.
  */
 
 function escapeHtml(s) {
@@ -10,7 +10,8 @@ function escapeHtml(s) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function renderTerminalHtml({ room, nodeId }) {
@@ -68,12 +69,16 @@ export function renderTerminalHtml({ room, nodeId }) {
 (() => {
   const ROOM = ${JSON.stringify(room)};
   const NODE = ${JSON.stringify(nodeId)};
-  const KEY_STORAGE = 'pi_runner_admin_key';
+  const KEY_STORAGE = 'atlas-pi-admin-key';
+  const LEGACY_KEY_STORAGE = 'pi_runner_admin_key';
   const $ = (id) => document.getElementById(id);
   const ANSI_RE = /\\x1B(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~]|\\][^\\x07]*\\x07)/g;
-  let es = null;
+  let abortCtrl = null;
 
-  function getKey() { return ($('keyInput').value || sessionStorage.getItem(KEY_STORAGE) || '').trim(); }
+  function readStoredKey() {
+    return (sessionStorage.getItem(KEY_STORAGE) || sessionStorage.getItem(LEGACY_KEY_STORAGE) || '').trim();
+  }
+  function getKey() { return ($('keyInput').value || readStoredKey() || '').trim(); }
   function append(text) {
     const el = $('screen');
     el.textContent += text.replace(ANSI_RE, '');
@@ -83,46 +88,90 @@ export function renderTerminalHtml({ room, nodeId }) {
   async function sendRaw(data) {
     const key = getKey();
     if (!key) return;
-    await fetch('/pi/admin/sessions/' + encodeURIComponent(ROOM) + '/' + encodeURIComponent(NODE) + '/terminal-input', {
+    await fetch('/pi/admin/' + encodeURIComponent(ROOM) + '/' + encodeURIComponent(NODE) + '/terminal-input', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': key },
       body: JSON.stringify({ backend: $('backendSel').value, data }),
     });
   }
 
-  function connect() {
-    const key = getKey();
-    if (!key) return;
-    sessionStorage.setItem(KEY_STORAGE, key);
-    if (es) es.close();
-    $('screen').textContent = '';
-    $('connBadge').textContent = '连接中…';
-    const url = '/pi/admin/sessions/' + encodeURIComponent(ROOM) + '/' + encodeURIComponent(NODE)
-      + '/stream?backend=' + encodeURIComponent($('backendSel').value)
-      + '&protocol=terminal&adminKey=' + encodeURIComponent(key);
-    es = new EventSource(url);
-    es.onopen = () => { $('connBadge').textContent = '已连接 (' + $('backendSel').value + ' · terminal)'; };
-    es.addEventListener('pi_event', (e) => {
+  function handleSseBlock(block) {
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of block.split(/\\r?\\n/)) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\\n');
+    if (eventName === 'pi_event') {
       try {
-        const d = JSON.parse(e.data);
+        const d = JSON.parse(rawData);
         if (d.type === 'terminal_data' && typeof d.data === 'string') {
           append(d.data);
         } else if (d.type === 'runner_error') {
           append('\\n[ERROR] ' + (d.error || '') + '\\n');
         }
       } catch {}
-    });
-    es.addEventListener('session_exit', (e) => {
-      append('\\n[进程已退出: ' + e.data + ']\\n');
+    } else if (eventName === 'session_exit') {
+      append('\\n[进程已退出: ' + rawData + ']\\n');
       $('connBadge').textContent = '已退出';
-    });
-    es.onerror = () => { $('connBadge').textContent = '连接中断'; };
+    }
   }
 
-  const saved = sessionStorage.getItem(KEY_STORAGE) || '';
+  async function connect() {
+    const key = getKey();
+    if (!key) return;
+    sessionStorage.setItem(KEY_STORAGE, key);
+    if (abortCtrl) abortCtrl.abort();
+    abortCtrl = new AbortController();
+    const signal = abortCtrl.signal;
+
+    $('screen').textContent = '';
+    $('connBadge').textContent = '连接中…';
+    const backend = $('backendSel').value;
+    const url = '/pi/admin/' + encodeURIComponent(ROOM) + '/' + encodeURIComponent(NODE)
+      + '/stream?backend=' + encodeURIComponent(backend)
+      + '&protocol=terminal';
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: { 'X-Pi-Admin-Key': key, Accept: 'text/event-stream' },
+        signal,
+      });
+      if (!resp.ok || !resp.body) {
+        $('connBadge').textContent = '连接失败 (' + resp.status + ')';
+        append('\\n[ERROR] HTTP ' + resp.status + '\\n');
+        return;
+      }
+      $('connBadge').textContent = '已连接 (' + backend + ' · terminal)';
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split(/\\r?\\n\\r?\\n/);
+        buf = parts.pop() || '';
+        for (const part of parts) {
+          if (part.trim()) handleSseBlock(part);
+        }
+      }
+      if (!signal.aborted) $('connBadge').textContent = '连接已关闭';
+    } catch (err) {
+      if (!signal.aborted) {
+        $('connBadge').textContent = '连接中断';
+        append('\\n[ERROR] ' + (err && err.message ? err.message : String(err)) + '\\n');
+      }
+    }
+  }
+
+  const saved = readStoredKey();
   if (saved) $('keyInput').value = saved;
 
-  $('btnConnect').addEventListener('click', connect);
+  $('btnConnect').addEventListener('click', () => { void connect(); });
   $('btnCtrlC').addEventListener('click', () => sendRaw('\\x03'));
   $('btnYes').addEventListener('click', () => sendRaw('y\\n'));
   $('btnClear').addEventListener('click', () => { $('screen').textContent = ''; });

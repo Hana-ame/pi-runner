@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { validateAdminKey } from './config.js';
 import { createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
 import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
 import {
@@ -60,14 +61,93 @@ import {
   writeWorkspaceFile,
 } from './workspaceTools.js';
 
-function sendJson(res, status, payload, corsOrigin = '*') {
+const MAX_TEXT_CHARS = 256 * 1024; // 256 KB
+const MAX_MODIFIED_FILES = 500;
+const MAX_PENDING_UI = 100;
+const MAX_SSE_BUFFER_BYTES = 512 * 1024; // 512 KB backpressure cap
+const STOP_REGEX_TAIL_CHARS = 8192;
+
+function appendBounded(current, delta, maxChars = MAX_TEXT_CHARS) {
+  const next = current + delta;
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+function corsHeaders(corsOrigin) {
+  const h = {
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  };
+  if (corsOrigin) {
+    h['Access-Control-Allow-Origin'] = corsOrigin;
+  }
+  return h;
+}
+
+function buildUiCsp(frameAncestors, { monacoBaseUrl = '' } = {}) {
+  let monacoOrigin = '';
+  if (monacoBaseUrl) {
+    try {
+      monacoOrigin = new URL(monacoBaseUrl).origin;
+    } catch {
+      monacoOrigin = '';
+    }
+  }
+  const extraOrigin = monacoOrigin ? ` ${monacoOrigin}` : '';
+  const workerDirective = monacoOrigin ? ` worker-src 'self' blob:${extraOrigin};` : '';
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'unsafe-inline'${extraOrigin}`,
+    `style-src 'self' 'unsafe-inline'${extraOrigin}`,
+    "img-src 'self' data:",
+    `font-src 'self' data:${extraOrigin}`,
+    "connect-src 'self'",
+    ...(workerDirective ? [workerDirective.trim().replace(/;$/, '')] : []),
+    "object-src 'none'",
+    "base-uri 'none'",
+    `frame-ancestors ${frameAncestors || "'self'"}`,
+  ].join('; ');
+}
+
+function parseHostHeaderHostname(rawHost) {
+  if (rawHost === undefined || rawHost === null) return '';
+  const s = String(rawHost).trim();
+  if (!s) return '';
+  if (/[\s\r\n/\\@]/.test(s)) return null;
+  if (s.startsWith('[')) {
+    const m = s.match(/^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/);
+    if (!m) return null;
+    if (m[2] !== undefined) {
+      const port = Number(m[2]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    }
+    return m[1].toLowerCase();
+  }
+  const colonCount = (s.match(/:/g) || []).length;
+  if (colonCount > 1) {
+    // Bare IPv6 without brackets
+    if (!/^[0-9a-fA-F:.]+$/.test(s)) return null;
+    return s.toLowerCase();
+  }
+  const [hostPart, portPart] = s.split(':');
+  if (!hostPart) return null;
+  if (portPart !== undefined) {
+    if (!/^\d{1,5}$/.test(portPart)) return null;
+    const port = Number(portPart);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  }
+  if (!/^[a-zA-Z0-9.-]+$/.test(hostPart)) return null;
+  return hostPart.toLowerCase();
+}
+
+function sendJson(res, status, payload, corsOrigin = '') {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': corsOrigin,
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'X-Content-Type-Options': 'nosniff',
+    ...corsHeaders(corsOrigin),
   });
   res.end(body);
 }
@@ -98,9 +178,19 @@ function readJsonBody(req, maxBytes) {
 }
 
 function writeSseEvent(res, eventName, data, seqId = null) {
-  if (res.writableEnded || res.destroyed) return;
+  if (res.writableEnded || res.destroyed) return false;
+  if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BUFFER_BYTES) {
+    try { res.end(); } catch {}
+    return false;
+  }
   const idPrefix = seqId !== null && seqId !== undefined ? `id: ${seqId}\n` : '';
-  res.write(`${idPrefix}event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+  try {
+    res.write(`${idPrefix}event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch {
+    try { res.destroy(); } catch {}
+    return false;
+  }
 }
 
 export function extractTextDelta(ev) {
@@ -123,6 +213,15 @@ export function extractThinkingDelta(ev) {
     return ev.delta;
   }
   return '';
+}
+
+function compileStopRegex(pattern) {
+  if (!pattern) return null;
+  try {
+    return new RegExp(pattern);
+  } catch {
+    return null;
+  }
 }
 
 function normalizeStopCondition(raw) {
@@ -151,6 +250,12 @@ function parseAfterSeq(req, urlObj) {
 }
 
 export function createPiRunnerServer(config, deps = {}) {
+  if (deps.allowTestKey !== true) {
+    const keyCheck = validateAdminKey(config?.adminKey);
+    if (!keyCheck.ok) {
+      throw new Error(keyCheck.error);
+    }
+  }
   const fetcher = deps.fetcher || fetch;
   const spawnSpecBuilder = deps.buildSpawnSpec || buildPiSpawnSpec;
   const backendManager = createBackendManager(config, {
@@ -159,12 +264,13 @@ export function createPiRunnerServer(config, deps = {}) {
     probeCliBinary: deps.probeCliBinary,
   });
   const SUPPORTED_BACKENDS = new Set(BACKEND_IDS);
+  const activeSseKeepAlives = new Set();
   function normalizeBackend(raw, fallback = null) {
     if (!raw) return fallback;
     const norm = String(raw).trim().toLowerCase();
     return SUPPORTED_BACKENDS.has(norm) ? norm : fallback;
   }
-  function getAllBackendStatuses(force = false) {
+  async function getAllBackendStatuses(force = false) {
     return backendManager.probeAll(force);
   }
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
@@ -218,7 +324,10 @@ export function createPiRunnerServer(config, deps = {}) {
         subscribers.delete(res);
         continue;
       }
-      writeSseEvent(res, eventName, data, seqId);
+      const ok = writeSseEvent(res, eventName, data, seqId);
+      if (!ok) {
+        subscribers.delete(res);
+      }
     }
   }
 
@@ -351,6 +460,7 @@ export function createPiRunnerServer(config, deps = {}) {
       turnCount: 0,
       eventSeq: 0,
       stopCondition: normalizeStopCondition(opts.stopCondition),
+      stopRegexCompiled: compileStopRegex(normalizeStopCondition(opts.stopCondition).stopRegex),
       stopTriggered: false,
       lastStopReason: '',
       stopTimer: null,
@@ -381,9 +491,9 @@ export function createPiRunnerServer(config, deps = {}) {
     const handleSessionEvent = (ev) => {
         state.lastActivityAt = Date.now();
         const delta = extractTextDelta(ev);
-        if (delta) { state.outputText += delta; state.turnHadOutput = true; }
+        if (delta) { state.outputText = appendBounded(state.outputText, delta, MAX_TEXT_CHARS); state.turnHadOutput = true; }
         const tDelta = extractThinkingDelta(ev);
-        if (tDelta) { state.thinkingText += tDelta; state.turnHadOutput = true; }
+        if (tDelta) { state.thinkingText = appendBounded(state.thinkingText, tDelta, MAX_TEXT_CHARS); state.turnHadOutput = true; }
 
         // Capture assistant usage so we can tell a swallowed LLM error from a legitimately
         // terse reply. An assistant message with empty text content AND usage.totalTokens===0
@@ -411,6 +521,10 @@ export function createPiRunnerServer(config, deps = {}) {
           if (tName === 'write' || tName === 'edit' || tName === 'str_replace_editor' || tName === 'write_to_file' || tName === 'edit_file' || tName === 'replace_file_content' || tName === 'multi_replace_file_content' || tName === 'create_file') {
             const p = ev.args?.path || ev.input?.path || ev.path || '';
             if (typeof p === 'string' && p.trim()) {
+              if (state.modifiedFiles.size >= MAX_MODIFIED_FILES) {
+                const oldest = state.modifiedFiles.values().next().value;
+                if (oldest !== undefined) state.modifiedFiles.delete(oldest);
+              }
               state.modifiedFiles.add(p.trim());
             }
             if (ev.type === 'tool_execution_end') {
@@ -450,10 +564,10 @@ export function createPiRunnerServer(config, deps = {}) {
             });
             state.status = 'idle';
           }
+          // Reset per-turn trackers at turn boundary
+          state.turnHadOutput = false;
+          state.turnAssistantUsage = null;
         }
-        // Reset per-turn trackers at turn boundary
-        state.turnHadOutput = false;
-        state.turnAssistantUsage = null;
 
         if (ev?.type === 'extension_ui_request' && ev.id) {
           if (state.stopCondition.autoApproveUi && ev.method === 'confirm') {
@@ -466,9 +580,17 @@ export function createPiRunnerServer(config, deps = {}) {
                 message: ev.message || '',
               });
             } catch {
+              if (state.pendingUiRequests.size >= MAX_PENDING_UI) {
+                const oldest = state.pendingUiRequests.keys().next().value;
+                if (oldest !== undefined) state.pendingUiRequests.delete(oldest);
+              }
               state.pendingUiRequests.set(ev.id, ev);
             }
           } else {
+            if (state.pendingUiRequests.size >= MAX_PENDING_UI) {
+              const oldest = state.pendingUiRequests.keys().next().value;
+              if (oldest !== undefined) state.pendingUiRequests.delete(oldest);
+            }
             state.pendingUiRequests.set(ev.id, ev);
           }
         }
@@ -484,14 +606,9 @@ export function createPiRunnerServer(config, deps = {}) {
         if (state.status === 'running' && !state.stopTriggered) {
           if (state.stopCondition.maxTurns > 0 && state.turnCount >= state.stopCondition.maxTurns) {
             triggerStopCondition(state, `Reached maxTurns (${state.stopCondition.maxTurns})`);
-          } else if (state.stopCondition.stopRegex && delta) {
-            try {
-              const re = new RegExp(state.stopCondition.stopRegex);
-              if (re.test(state.outputText)) {
-                triggerStopCondition(state, `Matched stopRegex /${state.stopCondition.stopRegex}/`);
-              }
-            } catch {
-              // ignore invalid regex
+          } else if (state.stopRegexCompiled && delta) {
+            if (state.stopRegexCompiled.test(state.outputText.slice(-STOP_REGEX_TAIL_CHARS))) {
+              triggerStopCondition(state, `Matched stopRegex /${state.stopCondition.stopRegex}/`);
             }
           }
         }
@@ -622,7 +739,15 @@ export function createPiRunnerServer(config, deps = {}) {
     // SECURITY: use the same trusted-IP resolution as the admin lockout.
     // Reading XFF index 0 here let an attacker rotate the rate-limit key per
     // request and bypass the public limiter entirely.
-    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops });
+    if (!config.publicEnabled) {
+      return sendJson(
+        res,
+        403,
+        { ok: false, error: 'Public guest execution is disabled on this server (set PI_PUBLIC_ENABLED=true with sandbox to enable)' },
+        config.corsOrigin
+      );
+    }
+    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies });
     const rate = publicRateCheck(`${clientIp}:${room}:${nodeId}`);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
@@ -661,7 +786,7 @@ export function createPiRunnerServer(config, deps = {}) {
       return sendJson(res, promptRes.status, { ok: false, error: promptRes.error }, config.corsOrigin);
     }
 
-    const runId = `pub-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const runId = `pub-${Date.now().toString(36)}-${crypto.randomBytes(16).toString('hex')}`;
     const workspaceDir = path.join(config.workspacesDir, 'public', runId);
 
     const run = {
@@ -732,7 +857,7 @@ export function createPiRunnerServer(config, deps = {}) {
       ...spec,
       onEvent: (ev) => {
         const delta = extractTextDelta(ev);
-        if (delta) run.outputText += delta;
+        if (delta) run.outputText = appendBounded(run.outputText, delta, MAX_TEXT_CHARS);
         const seq = ++run.eventSeq;
         run.events.push({ seq, eventName: 'pi_event', payload: ev });
         if (run.events.length > 300) run.events.shift();
@@ -784,18 +909,22 @@ export function createPiRunnerServer(config, deps = {}) {
   }
 
   function handleSseStream(req, res, subscribers, initialEnvelopes, afterSeq = 0, alreadyFinishedPayload = null) {
-    res.writeHead(200, {
+    const sseHeaders = {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': config.corsOrigin,
-    });
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (config.corsOrigin) {
+      sseHeaders['Access-Control-Allow-Origin'] = config.corsOrigin;
+    }
+    res.writeHead(200, sseHeaders);
     res.write(': connected\n\n');
 
     for (const env of initialEnvelopes) {
       if (env.seq > afterSeq) {
-        writeSseEvent(res, env.eventName, env.payload, env.seq);
+        if (!writeSseEvent(res, env.eventName, env.payload, env.seq)) return;
       }
     }
 
@@ -809,69 +938,79 @@ export function createPiRunnerServer(config, deps = {}) {
     const keepAlive = setInterval(() => {
       if (res.writableEnded || res.destroyed) {
         clearInterval(keepAlive);
+        activeSseKeepAlives.delete(keepAlive);
         subscribers.delete(res);
         return;
       }
-      res.write(': keepalive\n\n');
+      if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BUFFER_BYTES) {
+        clearInterval(keepAlive);
+        activeSseKeepAlives.delete(keepAlive);
+        subscribers.delete(res);
+        try { res.end(); } catch {}
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        activeSseKeepAlives.delete(keepAlive);
+        subscribers.delete(res);
+      }
     }, 15_000);
     keepAlive.unref?.();
+    activeSseKeepAlives.add(keepAlive);
 
-    req.on('close', () => {
+    const cleanup = () => {
       clearInterval(keepAlive);
+      activeSseKeepAlives.delete(keepAlive);
       subscribers.delete(res);
-    });
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   }
 
   const server = http.createServer(async (req, res) => {
-    // Optional Host header allowlist (inspired by agegr/pi-web PI_WEB_ALLOWED_HOSTS)
+    try {
+    // Optional Host header allowlist (rejects empty or malformed Host when PI_ALLOWED_HOSTS is configured; supports IPv6)
+    const parsedHost = parseHostHeaderHostname(req.headers.host);
+    if (parsedHost === null) {
+      return sendJson(res, 400, { ok: false, error: 'Malformed Host header' }, config.corsOrigin);
+    }
     if (Array.isArray(config.allowedHosts) && config.allowedHosts.length > 0) {
-      const reqHost = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
-      if (reqHost && !['127.0.0.1', 'localhost', '::1'].includes(reqHost) && !config.allowedHosts.includes(reqHost)) {
-        return sendJson(res, 403, { ok: false, error: `Host '${reqHost}' is not in PI_ALLOWED_HOSTS` }, config.corsOrigin);
+      if (!parsedHost) {
+        return sendJson(res, 403, { ok: false, error: 'Missing Host header (required by PI_ALLOWED_HOSTS)' }, config.corsOrigin);
+      }
+      if (!['127.0.0.1', 'localhost', '::1'].includes(parsedHost) && !config.allowedHosts.includes(parsedHost)) {
+        return sendJson(res, 403, { ok: false, error: `Host '${parsedHost}' is not in PI_ALLOWED_HOSTS` }, config.corsOrigin);
       }
     }
 
     const method = req.method || 'GET';
     if (method === 'OPTIONS') {
       res.writeHead(204, {
-        'Access-Control-Allow-Origin': config.corsOrigin,
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        ...corsHeaders(config.corsOrigin),
       });
       res.end();
       return;
     }
 
-    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Invalid request URL or Host header' }, config.corsOrigin);
+    }
     const pathname = urlObj.pathname;
 
-    // ── Health endpoint ─────────────────────────────────────────────────
+    // ── Minimal Health endpoint (no host paths, versions, or synchronous probing) ──
     if (method === 'GET' && (pathname === '/pi/health' || pathname === '/health')) {
-      const backends = getAllBackendStatuses();
       return sendJson(
         res,
         200,
         {
           ok: true,
           service: 'pi-runner',
-          version: '1.2.0',
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-          defaultBackend: backendManager.getDefaultBackend(),
-          piPath: config.piPath,
-          piInstalled: backends.pi.installed,
-          piVersion: backends.pi.version,
-          piInstallHint: backends.pi.installHint,
-          agyPath: config.agyPath,
-          agyInstalled: backends.agy.installed,
-          agyVersion: backends.agy.version,
-          agyInstallHint: backends.agy.installHint,
-          backends,
-          elyfnInstallPath: config.elyfnInstallPath,
-          useHostSessions: config.useHostSessions,
-          sandboxMode: config.sandboxMode,
-          adminAuthConfigured: Boolean(config.adminKey),
-          activePublicRuns: Array.from(publicRuns.values()).filter((r) => r.status === 'running').length,
-          activeAdminSessions: adminSessions.size,
         },
         config.corsOrigin
       );
@@ -884,7 +1023,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
       });
       res.end(html);
       return;
@@ -902,7 +1041,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
       });
       res.end(html);
       return;
@@ -915,7 +1054,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
       });
       res.end(html);
       return;
@@ -934,7 +1073,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
       });
       res.end(html);
       return;
@@ -953,7 +1092,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { monacoBaseUrl: config.monacoBaseUrl }),
       });
       res.end(html);
       return;
@@ -972,7 +1111,7 @@ export function createPiRunnerServer(config, deps = {}) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': `frame-ancestors ${config.frameAncestors || "'self'"}`,
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
       });
       res.end(html);
       return;
@@ -1044,7 +1183,7 @@ export function createPiRunnerServer(config, deps = {}) {
           config.corsOrigin
         );
       }
-      const adminIp = getClientIp(req);
+      const adminIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies });
       const lockState = adminAuthGuard.checkLocked(adminIp);
       if (lockState.locked) {
         res.setHeader('Retry-After', String(lockState.retryAfterSec));
@@ -1094,8 +1233,9 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
+            version: '1.2.0',
             defaultBackend: backendManager.getDefaultBackend(),
-            backends: getAllBackendStatuses(false),
+            backends: await getAllBackendStatuses(false),
           },
           config.corsOrigin
         );
@@ -1108,8 +1248,9 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
+            version: '1.2.0',
             defaultBackend: backendManager.getDefaultBackend(),
-            backends: getAllBackendStatuses(true),
+            backends: await getAllBackendStatuses(true),
           },
           config.corsOrigin
         );
@@ -1120,7 +1261,7 @@ export function createPiRunnerServer(config, deps = {}) {
         let body;
         try {
           body = await readJsonBody(req, config.maxBodyBytes);
-          const updated = backendManager.updateSettings(body);
+          const updated = await backendManager.updateSettings(body);
           return sendJson(res, 200, { ok: true, ...updated }, config.corsOrigin);
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid settings' }, config.corsOrigin);
@@ -1292,7 +1433,7 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       const adminMatch = pathname.match(
-        /^\/pi\/admin\/(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input|trace)$/
+        /^\/pi\/admin\/(?:sessions\/)?(.+)\/([^/]+)\/(stream|state|messages|files|file\/create|file\/base|file|git|exec|prompt|steer|follow-up|abort|compact|stats|tree|fork|rename|export|models|model|mcp|ui-response|reset|terminal-input|trace)$/
       );
       if (!adminMatch) {
         return sendJson(res, 404, { ok: false, error: 'Unknown admin endpoint' }, config.corsOrigin);
@@ -1323,7 +1464,7 @@ export function createPiRunnerServer(config, deps = {}) {
         }
         if (method === 'GET' && action === 'file/base') {
           const relPath = urlObj.searchParams.get('path') || '';
-          const r = readGitHeadFile(workspaceDir, relPath);
+          const r = await readGitHeadFile(workspaceDir, relPath);
           return sendJson(res, r.ok ? 200 : r.status || 400, r, config.corsOrigin);
         }
         if (method === 'PUT' && action === 'file') {
@@ -1358,13 +1499,13 @@ export function createPiRunnerServer(config, deps = {}) {
         }
         if (method === 'GET' && action === 'git') {
           const fileFilter = urlObj.searchParams.get('file') || '';
-          return sendJson(res, 200, inspectWorkspaceGit(workspaceDir, fileFilter), config.corsOrigin);
+          return sendJson(res, 200, await inspectWorkspaceGit(workspaceDir, fileFilter), config.corsOrigin);
         }
         if (method === 'POST' && action === 'exec') {
           let body;
           try { body = await readJsonBody(req, config.maxBodyBytes); }
           catch (err) { return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin); }
-          const r = runWorkspaceCommand(workspaceDir, body.command, body.timeoutMs);
+          const r = await runWorkspaceCommand(workspaceDir, body.command, body.timeoutMs);
           return sendJson(res, r.status || 200, r, config.corsOrigin);
         }
       }
@@ -1563,6 +1704,7 @@ export function createPiRunnerServer(config, deps = {}) {
           }
           const session = resSession.session;
           session.stopCondition = stopCondition;
+          session.stopRegexCompiled = compileStopRegex(stopCondition.stopRegex);
           session.stopTriggered = false;
           session.lastStopReason = '';
           session.turnCount = 0;
@@ -1771,6 +1913,14 @@ export function createPiRunnerServer(config, deps = {}) {
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' }, config.corsOrigin);
+    } catch (err) {
+      return sendJson(
+        res,
+        500,
+        { ok: false, error: err instanceof Error ? err.message : 'Internal server error' },
+        config.corsOrigin
+      );
+    }
   });
 
   const idleTimer = setInterval(() => {
@@ -1787,20 +1937,30 @@ export function createPiRunnerServer(config, deps = {}) {
 
   async function closeAll() {
     clearInterval(idleTimer);
-    for (const sub of Array.from(globalMuxSubscribers)) {
-      try {
-        sub.end();
-      } catch {
-        // ignore
-      }
+    for (const t of Array.from(activeSseKeepAlives)) {
+      clearInterval(t);
     }
-    globalMuxSubscribers.clear();
+    activeSseKeepAlives.clear();
+    const endSubs = (subs) => {
+      if (!subs) return;
+      for (const sub of Array.from(subs)) {
+        try {
+          sub.end();
+        } catch {
+          // ignore
+        }
+      }
+      subs.clear();
+    };
+    endSubs(globalMuxSubscribers);
     const stops = [];
     for (const run of publicRuns.values()) {
+      endSubs(run.subscribers);
       if (run.proc) stops.push(run.proc.shutdown(1500));
     }
     for (const sess of adminSessions.values()) {
       clearSessionStopTimer(sess);
+      endSubs(sess.subscribers);
       if (sess.proc) stops.push(sess.proc.shutdown(1500));
     }
     await Promise.allSettled(stops);

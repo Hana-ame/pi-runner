@@ -100,7 +100,7 @@ export function renderAdminDashboardHtml() {
 <header>
   <div class="brand">
     <span>Agent Gateway 管理台</span>
-    <span class="pill" id="svcVersion">v1.0.0</span>
+    <span class="pill" id="svcVersion">v1.2.0</span>
     <span class="pill" id="installedCount">检测中…</span>
   </div>
   <div class="controls">
@@ -158,9 +158,19 @@ export function renderAdminDashboardHtml() {
 
 <script>
 (() => {
-  const KEY_STORAGE = 'pi_runner_admin_key';
+  const KEY_STORAGE = 'atlas-pi-admin-key';
+  const LEGACY_KEY_STORAGE = 'pi_runner_admin_key';
   const $ = (id) => document.getElementById(id);
   let state = { defaultBackend: 'pi', backends: {} };
+
+  function escHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   function toast(msg, isErr = false) {
     const el = $('toast');
@@ -171,8 +181,17 @@ export function renderAdminDashboardHtml() {
     el._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
   }
 
+  function readStoredKey() {
+    return (sessionStorage.getItem(KEY_STORAGE) || sessionStorage.getItem(LEGACY_KEY_STORAGE) || '').trim();
+  }
+
+  function saveStoredKey(k) {
+    if (!k) return;
+    sessionStorage.setItem(KEY_STORAGE, k);
+  }
+
   function getKey() {
-    return ($('adminKeyInput').value || sessionStorage.getItem(KEY_STORAGE) || '').trim();
+    return ($('adminKeyInput').value || readStoredKey() || '').trim();
   }
 
   async function api(path, opts = {}) {
@@ -196,14 +215,16 @@ export function renderAdminDashboardHtml() {
     const defSel = $('defaultBackendSelect');
     defSel.innerHTML = ids.map((id) => {
       const b = state.backends[id];
-      return '<option value="' + id + '"' + (state.defaultBackend === id ? ' selected' : '') + '>'
-        + b.label + (b.installed ? ' ✓' : ' (未安装)') + '</option>';
+      return '<option value="' + escHtml(id) + '"' + (state.defaultBackend === id ? ' selected' : '') + '>'
+        + escHtml(b.label) + (b.installed ? ' ✓' : ' (未安装)') + '</option>';
     }).join('');
 
     // Test runner backend selector
     const tBack = $('testBackend');
     const prevTestBack = tBack.value || state.defaultBackend;
-    tBack.innerHTML = ids.map((id) => '<option value="' + id + '"' + (prevTestBack === id ? ' selected' : '') + '>' + state.backends[id].label + '</option>').join('');
+    tBack.innerHTML = ids.map((id) =>
+      '<option value="' + escHtml(id) + '"' + (prevTestBack === id ? ' selected' : '') + '>' + escHtml(state.backends[id].label) + '</option>'
+    ).join('');
     syncTestProtocols();
 
     // Cards grid
@@ -218,32 +239,32 @@ export function renderAdminDashboardHtml() {
       card.dataset.id = id;
       const protoOptions = (b.availableProtocols || []).map((p) => {
         const det = (b.detectedProtocols || []).includes(p.id);
-        return '<option value="' + p.id + '"' + (b.protocol === p.id ? ' selected' : '') + '>'
-          + p.label + (b.installed && det ? ' ✓' : '') + '</option>';
+        return '<option value="' + escHtml(p.id) + '"' + (b.protocol === p.id ? ' selected' : '') + '>'
+          + escHtml(p.label) + (b.installed && det ? ' ✓' : '') + '</option>';
       }).join('');
 
       const tagsHtml = (b.availableProtocols || []).map((p) => {
         const active = b.protocol === p.id;
-        return '<span class="pill ' + (active ? 'ok' : '') + '">' + p.id + (p.interactiveUi ? ' · 审批' : '') + '</span>';
+        return '<span class="pill ' + (active ? 'ok' : '') + '">' + escHtml(p.id) + (p.interactiveUi ? ' · 审批' : '') + '</span>';
       }).join('');
 
       card.innerHTML =
         '<div class="card-head">'
-          + '<div><div class="card-title">' + b.label + '</div><div class="card-sub">' + b.vendor + ' · id: <code>' + id + '</code></div></div>'
-          + '<span class="pill ' + (b.installed ? 'ok' : 'err') + '">' + (b.installed ? ('已安装 · ' + (b.version || 'OK')) : '未检测到') + '</span>'
+          + '<div><div class="card-title">' + escHtml(b.label) + '</div><div class="card-sub">' + escHtml(b.vendor) + ' · id: <code>' + escHtml(id) + '</code></div></div>'
+          + '<span class="pill ' + (b.installed ? 'ok' : 'err') + '">' + (b.installed ? ('已安装 · ' + escHtml(b.version || 'OK')) : '未检测到') + '</span>'
         + '</div>'
         + '<div class="proto-tags">' + tagsHtml + '</div>'
         + '<div class="field"><label>接入协议 / 模式（可实时切换）</label><select data-field="protocol">' + protoOptions + '</select></div>'
         + '<div class="row">'
-          + '<div class="field"><label>可执行文件路径</label><input data-field="binPath" value="' + (b.binPath || id).replace(/"/g, '&quot;') + '" /></div>'
-          + '<div class="field"><label>默认模型（留空用 CLI 默认）</label><input data-field="model" value="' + (b.model || '').replace(/"/g, '&quot;') + '" placeholder="例如 gemini-3.8-flash-medium" /></div>'
+          + '<div class="field"><label>可执行文件路径</label><input data-field="binPath" value="' + escHtml(b.binPath || id) + '" /></div>'
+          + '<div class="field"><label>默认模型（留空用 CLI 默认）</label><input data-field="model" value="' + escHtml(b.model || '') + '" placeholder="例如 gemini-3.8-flash-medium" /></div>'
         + '</div>'
         + '<div class="check-row">'
           + '<label><input type="checkbox" data-field="enabled"' + (b.enabled ? ' checked' : '') + ' /> 启用</label>'
           + '<label><input type="checkbox" data-field="autoApprove"' + (b.autoApprove ? ' checked' : '') + ' /> 自动放行权限</label>'
-          + '<button class="secondary" data-save-one="' + id + '" style="margin-left:auto;padding:5px 10px;">保存此项</button>'
+          + '<button class="secondary" data-save-one="' + escHtml(id) + '" style="margin-left:auto;padding:5px 10px;">保存此项</button>'
         + '</div>'
-        + (!b.installed && b.installHint ? '<div class="hint">安装提示：' + b.installHint + '</div>' : '');
+        + (!b.installed && b.installHint ? '<div class="hint">安装提示：' + escHtml(b.installHint) + '</div>' : '');
 
       grid.appendChild(card);
     }
@@ -259,12 +280,16 @@ export function renderAdminDashboardHtml() {
     const pSel = $('testProtocol');
     if (!b) { pSel.innerHTML = ''; return; }
     pSel.innerHTML = (b.availableProtocols || []).map((p) =>
-      '<option value="' + p.id + '"' + (b.protocol === p.id ? ' selected' : '') + '>' + p.label + '</option>'
+      '<option value="' + escHtml(p.id) + '"' + (b.protocol === p.id ? ' selected' : '') + '>' + escHtml(p.label) + '</option>'
     ).join('');
   }
 
   function collectCardConfig(id) {
-    const card = document.querySelector('.card[data-id="' + id + '"]');
+    const cards = document.querySelectorAll('.card');
+    let card = null;
+    for (const c of cards) {
+      if (c.dataset.id === id) { card = c; break; }
+    }
     if (!card) return null;
     return {
       protocol: card.querySelector('[data-field="protocol"]').value,
@@ -277,11 +302,10 @@ export function renderAdminDashboardHtml() {
 
   async function loadBackends(forceProbe = false) {
     try {
-      const h = await fetch('/pi/health').then((r) => r.json());
-      if (h.version) $('svcVersion').textContent = 'v' + h.version;
       const data = forceProbe
         ? await api('/pi/admin/backends/probe', { method: 'POST', body: '{}' })
         : await api('/pi/admin/backends');
+      if (data.version) $('svcVersion').textContent = 'v' + data.version;
       state.defaultBackend = data.defaultBackend;
       state.backends = data.backends || {};
       $('statusLine').textContent = '已连接 · 宿主机环境自动探知完成（' + new Date().toLocaleTimeString() + '）';
@@ -342,11 +366,11 @@ export function renderAdminDashboardHtml() {
       }
       tbody.innerHTML = list.map((s) =>
         '<tr>'
-          + '<td><code>' + s.room + '/' + s.nodeId + '</code></td>'
-          + '<td>' + (s.backend || 'pi') + '</td>'
-          + '<td>' + (s.protocol || '-') + '</td>'
-          + '<td><span class="pill ' + (s.status === 'idle' ? 'ok' : '') + '">' + s.status + '</span></td>'
-          + '<td>' + (s.turnCount || 0) + '</td>'
+          + '<td><code>' + escHtml(s.room) + '/' + escHtml(s.nodeId) + '</code></td>'
+          + '<td>' + escHtml(s.backend || 'pi') + '</td>'
+          + '<td>' + escHtml(s.protocol || '-') + '</td>'
+          + '<td><span class="pill ' + (s.status === 'idle' ? 'ok' : '') + '">' + escHtml(s.status) + '</span></td>'
+          + '<td>' + escHtml(s.turnCount || 0) + '</td>'
           + '<td>'
             + '<a class="link" target="_blank" href="/pi/ui/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">会话页 ↗</a> · '
             + '<a class="link" target="_blank" href="/pi/editor/' + encodeURIComponent(s.room) + '/' + encodeURIComponent(s.nodeId) + '">编辑器 ↗</a> · '
@@ -369,7 +393,7 @@ export function renderAdminDashboardHtml() {
 
     $('testOutput').textContent = '正在向 ' + backend + ' (' + protocol + ') 发送测试…';
     try {
-      const res = await api('/pi/admin/sessions/' + encodeURIComponent(room) + '/' + encodeURIComponent(nodeId) + '/prompt', {
+      const res = await api('/pi/admin/' + encodeURIComponent(room) + '/' + encodeURIComponent(nodeId) + '/prompt', {
         method: 'POST',
         body: JSON.stringify({ backend, protocol, message }),
       });
@@ -378,7 +402,7 @@ export function renderAdminDashboardHtml() {
       // Poll state briefly to display output
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 800));
-        const st = await api('/pi/admin/sessions/' + encodeURIComponent(room) + '/' + encodeURIComponent(nodeId) + '/state');
+        const st = await api('/pi/admin/' + encodeURIComponent(room) + '/' + encodeURIComponent(nodeId) + '/state');
         if (st.status === 'idle' || st.status === 'exited') {
           $('testOutput').textContent = JSON.stringify({
             backend: st.backend,
@@ -399,12 +423,12 @@ export function renderAdminDashboardHtml() {
     }
   }
 
-  const savedKey = sessionStorage.getItem(KEY_STORAGE) || '';
+  const savedKey = readStoredKey();
   if (savedKey) $('adminKeyInput').value = savedKey;
 
   $('btnConnect').addEventListener('click', () => {
     const k = $('adminKeyInput').value.trim();
-    if (k) sessionStorage.setItem(KEY_STORAGE, k);
+    if (k) saveStoredKey(k);
     loadBackends(false);
   });
   $('btnProbe').addEventListener('click', () => loadBackends(true));

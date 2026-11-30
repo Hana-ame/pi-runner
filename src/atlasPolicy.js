@@ -9,6 +9,8 @@
  * `allowedInputPorts` whitelist.
  */
 
+const FETCH_TIMEOUT_MS = 10_000;
+
 function encodeRoomForUrl(room) {
   return room
     .split('/')
@@ -32,6 +34,9 @@ function findPiAgentBlock(contents) {
 export function extractNodePiPolicy(blueprint, nodeId) {
   if (!blueprint || typeof blueprint !== 'object' || !blueprint.nodes || typeof blueprint.nodes !== 'object') {
     return { ok: false, status: 404, error: 'Room blueprint not found or empty' };
+  }
+  if (!Object.hasOwn(blueprint.nodes, nodeId)) {
+    return { ok: false, status: 404, error: `Node '${nodeId}' not found in authoritative blueprint` };
   }
   const node = blueprint.nodes[nodeId];
   if (!node || typeof node !== 'object') {
@@ -101,7 +106,7 @@ export function validateAndBuildPublicPrompt(policy, rawInputs) {
   }
 
   const allowedSet = new Set(policy.allowedInputPorts);
-  const sanitized = {};
+  const sanitized = Object.create(null);
   let totalChars = 0;
 
   for (const [key, val] of Object.entries(rawInputs)) {
@@ -135,13 +140,13 @@ export function validateAndBuildPublicPrompt(policy, rawInputs) {
   let finalPrompt;
   if (policy.promptTemplate) {
     finalPrompt = policy.promptTemplate.replace(/\{\{\s*([a-zA-Z0-9._-]+)\s*\}\}/g, (_m, k) =>
-      Object.prototype.hasOwnProperty.call(sanitized, k) ? sanitized[k] : ''
+      Object.hasOwn(sanitized, k) ? sanitized[k] : ''
     );
-  } else if (policy.allowedInputPorts.length === 1 && sanitized[policy.allowedInputPorts[0]] !== undefined) {
+  } else if (policy.allowedInputPorts.length === 1 && Object.hasOwn(sanitized, policy.allowedInputPorts[0])) {
     finalPrompt = sanitized[policy.allowedInputPorts[0]];
   } else {
     finalPrompt = policy.allowedInputPorts
-      .filter((k) => sanitized[k] !== undefined && sanitized[k] !== '')
+      .filter((k) => Object.hasOwn(sanitized, k) && sanitized[k] !== '')
       .map((k) => `[${k}]\n${sanitized[k]}`)
       .join('\n\n');
   }
@@ -150,7 +155,7 @@ export function validateAndBuildPublicPrompt(policy, rawInputs) {
     return { ok: false, status: 400, error: 'Rendered prompt is empty' };
   }
 
-  return { ok: true, prompt: finalPrompt, sanitizedInputs: sanitized };
+  return { ok: true, prompt: finalPrompt, sanitizedInputs: { ...sanitized } };
 }
 
 export async function fetchAuthoritativeNodePolicy({
@@ -159,21 +164,30 @@ export async function fetchAuthoritativeNodePolicy({
   room,
   nodeId,
   fetcher = fetch,
+  timeoutMs = FETCH_TIMEOUT_MS,
 }) {
   const url = `${atlasBaseUrl}/api/rooms/${encodeRoomForUrl(room)}/blueprint`;
   const headers = { Accept: 'application/json' };
   if (atlasAgentApiKey) {
     headers['X-Agent-Api-Key'] = atlasAgentApiKey;
   }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  timer.unref?.();
   let resp;
   try {
-    resp = await fetcher(url, { method: 'GET', headers });
+    resp = await fetcher(url, { method: 'GET', headers, signal: ac.signal });
   } catch (err) {
+    const isAbort = err && (err.name === 'AbortError' || ac.signal.aborted);
     return {
       ok: false,
-      status: 502,
-      error: `Failed to reach Atlas blueprint endpoint: ${err instanceof Error ? err.message : String(err)}`,
+      status: isAbort ? 504 : 502,
+      error: isAbort
+        ? `Atlas blueprint lookup timed out after ${timeoutMs}ms`
+        : `Failed to reach Atlas blueprint endpoint: ${err instanceof Error ? err.message : String(err)}`,
     };
+  } finally {
+    clearTimeout(timer);
   }
   if (!resp.ok) {
     return {

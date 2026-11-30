@@ -143,6 +143,7 @@ export class JsonRpcStdioProcess {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    child.stdin?.on('error', () => {});
     this.stderrLines = [];
 
     const decoder = new StrictLfJsonlDecoder(
@@ -174,6 +175,7 @@ export class JsonRpcStdioProcess {
 
     child.on('error', (err) => {
       if (this.child !== child) return;
+      this.pendingPermissions.clear();
       this._rejectAllPending(err);
       this.onEvent({ type: 'runner_error', backend: this.backend, error: err.message });
     });
@@ -183,6 +185,7 @@ export class JsonRpcStdioProcess {
       this.child = null;
       this.closed = true;
       this.busy = false;
+      this.pendingPermissions.clear();
       this._rejectAllPending(new Error(`${this.backend} process exited (code=${code}, signal=${signal})`));
       this.onExit({ code, signal, stderr: this.stderrLines.slice(-5).join('\n') });
     });
@@ -707,6 +710,7 @@ export class JsonRpcStdioProcess {
     if (this.closed) return;
     this.closed = true;
     this.busy = false;
+    this.pendingPermissions.clear();
     const child = this.child;
     if (!child) {
       this.onExit({ code: 0, signal: null, stderr: '' });

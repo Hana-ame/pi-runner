@@ -2,17 +2,32 @@
 /**
  * @file index.js
  * @description Entrypoint for pi-runner (4th persistent service in atlas-workshop).
+ * Enforces fail-closed startup: refuses to bind if PI_ADMIN_KEY is missing, placeholder, or < 16 chars.
  */
 
-import { loadConfig } from './src/config.js';
+import { loadConfig, validateAdminKey } from './src/config.js';
 import { createPiRunnerServer } from './src/server.js';
 
 const config = loadConfig(process.env);
-const { server, closeAll } = createPiRunnerServer(config);
+const keyCheck = validateAdminKey(config.adminKey);
+if (!keyCheck.ok) {
+  console.error(`[pi-runner] FATAL: ${keyCheck.error}`);
+  process.exit(1);
+}
+
+let instance;
+try {
+  instance = createPiRunnerServer(config);
+} catch (err) {
+  console.error(`[pi-runner] FATAL: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
+const { server, closeAll } = instance;
 
 server.listen(config.port, config.host, () => {
   console.log(
-    `[pi-runner] listening on http://${config.host}:${config.port} (atlas=${config.atlasBaseUrl}, pi=${config.piPath}, sandbox=${config.sandboxMode}, adminAuth=${config.adminKey ? 'enabled' : 'disabled'})`
+    `[pi-runner] listening on http://${config.host}:${config.port} (atlas=${config.atlasBaseUrl}, sandbox=${config.sandboxMode}, publicEnabled=${config.publicEnabled}, adminAuth=enforced)`
   );
 });
 

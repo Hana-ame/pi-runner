@@ -1,13 +1,15 @@
 /**
  * @file src/backendRegistry.js
- * @description Unified registry, auto-detection prober, and persistent runtime settings store
+ * @description Unified registry, async auto-detection prober, and persistent runtime settings store
  * for 12 supported Coding Agent CLIs and their selectable access protocols.
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { resolveCrossPlatformSpawn } from './platform.js';
+import { spawn } from 'node:child_process';
+import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
+import { buildHostCliChildEnv } from './sandbox.js';
 
 export const BACKEND_CATALOG = {
   pi: {
@@ -163,34 +165,75 @@ for (const entry of Object.values(BACKEND_CATALOG)) {
 
 export const BACKEND_IDS = Object.keys(BACKEND_CATALOG);
 
+const MAX_PROBE_OUTPUT_BYTES = 256 * 1024;
+
 function runQuickCmd(binPath, args, timeoutMs = 2500) {
-  try {
-    const spec = resolveCrossPlatformSpawn(binPath, args);
-    const res = spawnSync(spec.cmd, spec.args, {
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      shell: spec.shell,
-      windowsHide: spec.windowsHide,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return {
-      ok: res.status === 0,
-      enoent: Boolean(res.error && res.error.code === 'ENOENT'),
-      stdout: String(res.stdout || ''),
-      stderr: String(res.stderr || ''),
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const spec = resolveCrossPlatformSpawn(binPath, args);
+      child = spawn(spec.cmd, spec.args, {
+        shell: spec.shell,
+        windowsHide: spec.windowsHide,
+        env: buildHostCliChildEnv(process.env, os.tmpdir()),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve({ ok: false, enoent: true, stdout: '', stderr: '' });
+      return;
+    }
+
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+
+    const finish = (ok, enoent = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok,
+        enoent,
+        stdout: Buffer.concat(outChunks, outBytes).toString('utf8'),
+        stderr: Buffer.concat(errChunks, errBytes).toString('utf8'),
+      });
     };
-  } catch {
-    return { ok: false, enoent: true, stdout: '', stderr: '' };
-  }
+
+    const timer = setTimeout(() => {
+      safeKillChild(child, 'SIGTERM');
+      const kt = setTimeout(() => safeKillChild(child, 'SIGKILL'), 500);
+      kt.unref?.();
+      finish(false, false);
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk) => {
+      if (outBytes >= MAX_PROBE_OUTPUT_BYTES) return;
+      const slice = chunk.subarray(0, MAX_PROBE_OUTPUT_BYTES - outBytes);
+      outChunks.push(slice);
+      outBytes += slice.length;
+    });
+    child.stderr?.on('data', (chunk) => {
+      if (errBytes >= MAX_PROBE_OUTPUT_BYTES) return;
+      const slice = chunk.subarray(0, MAX_PROBE_OUTPUT_BYTES - errBytes);
+      errChunks.push(slice);
+      errBytes += slice.length;
+    });
+
+    child.on('error', (err) => finish(false, Boolean(err && err.code === 'ENOENT')));
+    child.on('close', (code) => finish(code === 0, false));
+  });
 }
 
-export function probeBackendCapabilities(backendId, binPath) {
+export async function probeBackendCapabilities(backendId, binPath) {
   const meta = BACKEND_CATALOG[backendId];
   if (!meta) {
     return { installed: false, version: null, path: binPath, detectedProtocols: [], installHint: '' };
   }
 
-  const ver = runQuickCmd(binPath, ['--version'], 2500);
+  const ver = await runQuickCmd(binPath, ['--version'], 2500);
   if (ver.enoent || !ver.ok) {
     return {
       installed: false,
@@ -202,7 +245,7 @@ export function probeBackendCapabilities(backendId, binPath) {
   }
 
   const versionLine = (ver.stdout || ver.stderr).trim().split(/\r?\n/)[0] || 'installed';
-  const help = runQuickCmd(binPath, ['--help'], 2000);
+  const help = await runQuickCmd(binPath, ['--help'], 2000);
   const helpText = `${help.stdout}\n${help.stderr}`.toLowerCase();
   const detectedProtocols = [];
 
@@ -301,57 +344,62 @@ export function createBackendManager(config, customProbers = {}) {
 
   loadPersisted();
 
-  function probeAll(force = false) {
+  async function probeAll(force = false) {
     const now = Date.now();
     if (!force && probeCache && now - lastProbedAt < 15_000) {
       return probeCache;
     }
-    const result = {};
-    for (const id of BACKEND_IDS) {
-      const cfg = settings.backends[id];
-      const meta = BACKEND_CATALOG[id];
-      let probe;
-      if (id === 'pi' && typeof customProbers.probePiBinary === 'function') {
-        const p = customProbers.probePiBinary(cfg.binPath);
-        probe = { ...p, detectedProtocols: p.installed ? ['pi-rpc'] : [] };
-      } else if (id === 'agy' && typeof customProbers.probeAgyBinary === 'function') {
-        const p = customProbers.probeAgyBinary(cfg.binPath);
-        probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
-      } else if (typeof customProbers.probeCliBinary === 'function') {
-        const p = customProbers.probeCliBinary(id, cfg.binPath, meta.installHint);
-        probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
-      } else {
-        probe = probeBackendCapabilities(id, cfg.binPath);
-      }
+    const entries = await Promise.all(
+      BACKEND_IDS.map(async (id) => {
+        const cfg = settings.backends[id];
+        const meta = BACKEND_CATALOG[id];
+        let probe;
+        if (id === 'pi' && typeof customProbers.probePiBinary === 'function') {
+          const p = await customProbers.probePiBinary(cfg.binPath);
+          probe = { ...p, detectedProtocols: p.installed ? ['pi-rpc'] : [] };
+        } else if (id === 'agy' && typeof customProbers.probeAgyBinary === 'function') {
+          const p = await customProbers.probeAgyBinary(cfg.binPath);
+          probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
+        } else if (typeof customProbers.probeCliBinary === 'function') {
+          const p = await customProbers.probeCliBinary(id, cfg.binPath, meta.installHint);
+          probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
+        } else {
+          probe = await probeBackendCapabilities(id, cfg.binPath);
+        }
 
-      result[id] = {
-        id,
-        label: meta.label,
-        vendor: meta.vendor,
-        enabled: cfg.enabled,
-        binPath: cfg.binPath,
-        path: cfg.binPath,
-        protocol: cfg.protocol,
-        availableProtocols: meta.protocols,
-        detectedProtocols: probe.detectedProtocols || [],
-        installed: Boolean(probe.installed),
-        version: probe.version || null,
-        installHint: probe.installHint || '',
-        defaultModel: cfg.model || '',
-        model: cfg.model || '',
-        provider: cfg.provider || '',
-        effort: cfg.effort || '',
-        agent: cfg.agent || '',
-        permissionMode: cfg.permissionMode || '',
-        autoApprove: Boolean(cfg.autoApprove),
-      };
-    }
+        return [
+          id,
+          {
+            id,
+            label: meta.label,
+            vendor: meta.vendor,
+            enabled: cfg.enabled,
+            binPath: cfg.binPath,
+            path: cfg.binPath,
+            protocol: cfg.protocol,
+            availableProtocols: meta.protocols,
+            detectedProtocols: probe.detectedProtocols || [],
+            installed: Boolean(probe.installed),
+            version: probe.version || null,
+            installHint: probe.installHint || '',
+            defaultModel: cfg.model || '',
+            model: cfg.model || '',
+            provider: cfg.provider || '',
+            effort: cfg.effort || '',
+            agent: cfg.agent || '',
+            permissionMode: cfg.permissionMode || '',
+            autoApprove: Boolean(cfg.autoApprove),
+          },
+        ];
+      })
+    );
+    const result = Object.fromEntries(entries);
     probeCache = result;
-    lastProbedAt = now;
+    lastProbedAt = Date.now();
     return result;
   }
 
-  function updateSettings(payload) {
+  async function updateSettings(payload) {
     if (!payload || typeof payload !== 'object') {
       throw new Error('Invalid settings payload');
     }
@@ -388,7 +436,7 @@ export function createBackendManager(config, customProbers = {}) {
     probeCache = null;
     return {
       defaultBackend: settings.defaultBackend,
-      backends: probeAll(true),
+      backends: await probeAll(true),
     };
   }
 

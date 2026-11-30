@@ -319,6 +319,24 @@ function parseOneShotJsonOutput(stdout, stderr, exitCode, fallbackConvId = '') {
 /**
  * Runs a single headless `-p <prompt> --output-format json` invocation for `agy`, `codebuddy`, or `qoder`.
  */
+const DEFAULT_ONESHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MB
+const DEFAULT_ONESHOT_TIMEOUT_MS = 600_000; // 10 min
+
+function parseDurationMs(raw, fallbackMs = DEFAULT_ONESHOT_TIMEOUT_MS) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return fallbackMs;
+  const m = s.match(/^(\d+(?:\.\d+)?)(ms|s|m|h)?$/);
+  if (!m) return fallbackMs;
+  const v = Number(m[1]);
+  const unit = m[2] || 'ms';
+  if (!Number.isFinite(v) || v <= 0) return fallbackMs;
+  if (unit === 'h') return Math.floor(v * 3_600_000);
+  if (unit === 'm') return Math.floor(v * 60_000);
+  if (unit === 's') return Math.floor(v * 1000);
+  return Math.floor(v);
+}
+
 export function runStreamJsonOnce({
   backend = 'agy',
   binPath = 'agy',
@@ -334,6 +352,8 @@ export function runStreamJsonOnce({
   dangerouslySkipPermissions = false,
   sandbox = false,
   printTimeout = '',
+  timeoutMs = 0,
+  maxOutputBytes = DEFAULT_ONESHOT_MAX_OUTPUT_BYTES,
   maxTurns = 0,
   extraArgs = [],
   onChild = null,
@@ -387,26 +407,40 @@ export function runStreamJsonOnce({
 
     if (typeof onChild === 'function') onChild(child);
 
+    const maxBytes = Number.isFinite(Number(maxOutputBytes)) && Number(maxOutputBytes) > 0
+      ? Math.floor(Number(maxOutputBytes))
+      : DEFAULT_ONESHOT_MAX_OUTPUT_BYTES;
+    const effectiveTimeoutMs = timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : parseDurationMs(printTimeout, DEFAULT_ONESHOT_TIMEOUT_MS);
+
     const stdoutChunks = [];
     const stderrChunks = [];
-    child.stdout.on('data', (c) => stdoutChunks.push(c));
-    child.stderr.on('data', (c) => stderrChunks.push(c));
+    let totalOutputBytes = 0;
+    let overflowed = false;
+    let timedOut = false;
 
     let settled = false;
     const finish = (exitCode, signal, spawnErr = null) => {
       if (settled) return;
       settled = true;
+      clearTimeout(runTimer);
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
-      if (spawnErr) {
+      if (spawnErr || timedOut || overflowed) {
+        const errMsg = spawnErr
+          ? (spawnErr.message || String(spawnErr))
+          : timedOut
+            ? `${backend} timed out after ${effectiveTimeoutMs}ms`
+            : `${backend} output exceeded maxOutputBytes (${maxBytes} bytes)`;
         resolve({
           ok: false,
           backend,
           conversationId: String(conversationId || ''),
-          status: 'ERROR',
+          status: timedOut ? 'TIMEOUT' : 'ERROR',
           response: '',
-          error: spawnErr.message || String(spawnErr),
-          stderr,
+          error: errMsg,
+          stderr: stderr.slice(-2000),
           exitCode: -1,
           durationSeconds: (Date.now() - startedAt) / 1000,
           numTurns: null,
@@ -429,6 +463,42 @@ export function runStreamJsonOnce({
         durationSeconds: parsed.durationSeconds ?? (Date.now() - startedAt) / 1000,
       });
     };
+
+    const killForLimit = () => {
+      safeKillChild(child, 'SIGTERM');
+      const kt = setTimeout(() => safeKillChild(child, 'SIGKILL'), 1500);
+      kt.unref?.();
+    };
+
+    const runTimer = setTimeout(() => {
+      timedOut = true;
+      killForLimit();
+      finish(-1, 'SIGTERM', null);
+    }, effectiveTimeoutMs);
+    runTimer.unref?.();
+
+    child.stdout.on('data', (c) => {
+      if (overflowed || settled) return;
+      if (totalOutputBytes + c.length > maxBytes) {
+        overflowed = true;
+        killForLimit();
+        finish(-1, 'SIGTERM', null);
+        return;
+      }
+      totalOutputBytes += c.length;
+      stdoutChunks.push(c);
+    });
+    child.stderr.on('data', (c) => {
+      if (overflowed || settled) return;
+      if (totalOutputBytes + c.length > maxBytes) {
+        overflowed = true;
+        killForLimit();
+        finish(-1, 'SIGTERM', null);
+        return;
+      }
+      totalOutputBytes += c.length;
+      stderrChunks.push(c);
+    });
 
     child.on('error', (err) => finish(-1, null, err));
     child.on('exit', (code, signal) => finish(code, signal, null));
@@ -481,6 +551,7 @@ export class StreamJsonCliProcess {
     this.child = null;
     this.closed = false;
     this.restarting = false;
+    this._restartPromise = null;
     this.busy = false;
     this.turnStreamedText = false;
     this.conversationId = '';
@@ -530,6 +601,7 @@ export class StreamJsonCliProcess {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    child.stdin?.on('error', () => {});
     this.stderrLines = [];
 
     const decoder = new StrictLfJsonlDecoder(
@@ -797,45 +869,49 @@ export class StreamJsonCliProcess {
   }
 
   async _restartProcess() {
-    this.restarting = true;
-    const oldChild = this.child;
-    this.child = null;
-    this.busy = false;
-    this.turnStreamedText = false;
-    if (oldChild) {
-      await new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve();
-        };
-        oldChild.once('exit', finish);
-        const timer = setTimeout(() => {
+    const run = async () => {
+      this.restarting = true;
+      const oldChild = this.child;
+      this.child = null;
+      this.busy = false;
+      this.turnStreamedText = false;
+      if (oldChild) {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          oldChild.once('exit', finish);
+          const timer = setTimeout(() => {
+            safeKillChild(oldChild, 'SIGKILL');
+            finish();
+          }, 2000);
+          timer.unref?.();
           try {
-            oldChild.kill('SIGKILL');
+            oldChild.stdin?.end();
           } catch {
             // ignore
           }
-          finish();
-        }, 2000);
-        timer.unref?.();
-        try {
-          oldChild.stdin?.end();
-        } catch {
-          // ignore
-        }
-        try {
-          oldChild.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-      });
-    }
-    this.restarting = false;
-    if (!this.closed) {
-      this._spawnChild();
+          safeKillChild(oldChild, 'SIGTERM');
+        });
+      }
+      this.restarting = false;
+      if (!this.closed) {
+        this._spawnChild();
+      }
+    };
+    const prev = this._restartPromise || Promise.resolve();
+    const next = prev.catch(() => {}).then(run);
+    this._restartPromise = next;
+    try {
+      await next;
+    } finally {
+      if (this._restartPromise === next) {
+        this._restartPromise = null;
+      }
     }
   }
 
@@ -905,7 +981,7 @@ export class StreamJsonCliProcess {
       const hadActive = Boolean(this.child && this.busy);
       if (this.child) {
         try {
-          this.safeKillChild(child, 'SIGINT');
+          safeKillChild(this.child, 'SIGINT');
         } catch {
           // ignore
         }
@@ -1061,8 +1137,8 @@ export class OneShotCliProcess {
   _killActiveChild() {
     const c = this.activeChild;
     if (!c || c.killed) return false;
-    try { c.kill('SIGTERM'); } catch {}
-    const t = setTimeout(() => { try { if (!c.killed) c.kill('SIGKILL'); } catch {} }, 2000);
+    safeKillChild(c, 'SIGTERM');
+    const t = setTimeout(() => { if (!c.killed) safeKillChild(c, 'SIGKILL'); }, 2000);
     t.unref?.();
     return true;
   }

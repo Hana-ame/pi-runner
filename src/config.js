@@ -1,9 +1,10 @@
 /**
  * @file src/config.js
- * @description Runtime configuration loader for pi-runner v0.4.0 (zero external dependencies).
+ * @description Runtime configuration loader for pi-runner (zero external dependencies).
  *
- * Key separation invariant:
- * - `PI_ADMIN_KEY` controls high-privilege admin access to pi-runner (`/pi/admin/*`).
+ * Key separation & fail-closed startup invariants:
+ * - `PI_ADMIN_KEY` is MANDATORY (non-empty, non-placeholder, length >= 16) to start pi-runner.
+ * - `PI_PUBLIC_ENABLED` defaults to `false` (unauthenticated guest runs disabled by default).
  * - `ATLAS_AGENT_API_KEY` (or `AGENT_API_KEY`) is strictly scoped to reading Atlas blueprints
  *   and injecting into manual Atlas MCP sessions. It NEVER grants `PI_ADMIN_KEY` privileges.
  */
@@ -11,10 +12,59 @@
 import os from 'node:os';
 import path from 'node:path';
 
+export const MIN_ADMIN_KEY_LENGTH = 16;
+
+const PLACEHOLDER_KEY_PATTERNS = [
+  /^change[-_]?me\b/i,
+  /^replace[-_]?me\b/i,
+  /^your[-_]?admin[-_]?key/i,
+  /^placeholder/i,
+  /^example[-_]?key/i,
+  /^todo\b/i,
+];
+
+/**
+ * Validates that `PI_ADMIN_KEY` is non-empty, not a placeholder (e.g. `change-me-*`),
+ * and at least 16 characters long.
+ * @param {unknown} rawKey
+ * @returns {{ ok: boolean, error?: string }}
+ */
+export function validateAdminKey(rawKey) {
+  const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (!key) {
+    return {
+      ok: false,
+      error: 'PI_ADMIN_KEY is required and must be non-empty (fail-closed startup).',
+    };
+  }
+  for (const re of PLACEHOLDER_KEY_PATTERNS) {
+    if (re.test(key)) {
+      return {
+        ok: false,
+        error: `PI_ADMIN_KEY must not use a placeholder value (matched ${re}); generate a strong secret (>= ${MIN_ADMIN_KEY_LENGTH} chars).`,
+      };
+    }
+  }
+  if (key.length < MIN_ADMIN_KEY_LENGTH) {
+    return {
+      ok: false,
+      error: `PI_ADMIN_KEY must be at least ${MIN_ADMIN_KEY_LENGTH} characters long (got ${key.length}).`,
+    };
+  }
+  return { ok: true };
+}
+
 function parsePositiveInt(raw, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function parseNonNegativeInt(raw, fallback, max = Number.MAX_SAFE_INTEGER) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(max, Math.floor(n));
 }
 
 function parseBindAddr(raw) {
@@ -46,6 +96,8 @@ export function loadConfig(env = process.env) {
 
   const useHostSessions =
     env.PI_USE_HOST_SESSIONS === 'true' || env.PI_USE_HOST_SESSIONS === '1';
+  const publicEnabled =
+    env.PI_PUBLIC_ENABLED === 'true' || env.PI_PUBLIC_ENABLED === '1';
   const piCodingAgentDir = path.resolve(
     env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent')
   );
@@ -57,6 +109,7 @@ export function loadConfig(env = process.env) {
     sessionsDir: useHostSessions ? path.join(piCodingAgentDir, 'sessions') : path.join(dataDir, 'sessions'),
     piCodingAgentDir,
     useHostSessions,
+    publicEnabled,
     workspacesDir: path.join(dataDir, 'workspaces'),
     // Strictly separated: PI_ADMIN_KEY never falls back to AGENT_API_KEY
     adminKey: String(env.PI_ADMIN_KEY || '').trim(),
@@ -139,7 +192,7 @@ export function loadConfig(env = process.env) {
     kiroAutoApprove: env.KIRO_AUTO_APPROVE === 'true' || env.KIRO_AUTO_APPROVE === '1',
     bwrapPath: String(env.BWRAP_PATH || 'bwrap').trim(),
     sandboxMode,
-    corsOrigin: String(env.PI_RUNNER_CORS_ORIGIN || '*').trim(),
+    corsOrigin: String(env.PI_RUNNER_CORS_ORIGIN ?? '').trim(),
     // Security headers inspired by agegr/pi-web
     allowedHosts: String(env.PI_ALLOWED_HOSTS || '')
       .split(',')
@@ -150,10 +203,13 @@ export function loadConfig(env = process.env) {
     vscodeRemoteHost: String(env.PI_VSCODE_SSH_HOST || '').trim(),
     publicRateLimitPerMin: parsePositiveInt(env.PI_PUBLIC_RATE_LIMIT_PER_MIN, 15, 1, 600),
     // Number of trusted reverse proxies in front of pi-runner, used to resolve
-    // the real client IP from X-Forwarded-For. Default 0 = trust only the
-    // Nginx-overwritten X-Real-IP header (never XFF index 0, which clients can
-    // forge to bypass the progressive admin lockout and public rate limiter).
-    trustProxyHops: parsePositiveInt(env.PI_TRUST_PROXY_HOPS, 0, 0, 10),
+    // the real client IP from X-Real-IP / X-Forwarded-For ONLY when the direct
+    // socket peer is loopback or listed in PI_TRUSTED_PROXIES.
+    trustProxyHops: parseNonNegativeInt(env.PI_TRUST_PROXY_HOPS, 0, 10),
+    trustedProxies: String(env.PI_TRUSTED_PROXIES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
     publicTimeoutMs: parsePositiveInt(env.PI_PUBLIC_TIMEOUT_MS, 180_000, 5_000, 1_800_000),
     maxPublicRuns: parsePositiveInt(env.PI_MAX_PUBLIC_RUNS, 100, 5, 1000),
     maxAdminSessions: parsePositiveInt(env.PI_MAX_ADMIN_SESSIONS, 16, 1, 128),

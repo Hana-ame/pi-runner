@@ -37,6 +37,7 @@ export class PiRpcProcess {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    child.stdin?.on('error', () => {});
 
     const decoder = new StrictLfJsonlDecoder(
       (record) => {

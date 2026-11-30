@@ -229,7 +229,7 @@ export function renderStandaloneEditorHtml({
     let diffEditor = null;
     let diffSideBySide = true;
 
-    $('adminKeyInput').value = sessionStorage.getItem(KEY_ADMIN) || '';
+    $('adminKeyInput').value = sessionStorage.getItem(KEY_ADMIN) || sessionStorage.getItem('pi_runner_admin_key') || '';
     $('sshHostInput').value = sessionStorage.getItem(KEY_SSH) || BOOT.vscodeRemoteHost || '';
     $('adminKeyInput').addEventListener('input', (e) => sessionStorage.setItem(KEY_ADMIN, e.target.value));
     $('sshHostInput').addEventListener('input', (e) => sessionStorage.setItem(KEY_SSH, e.target.value));

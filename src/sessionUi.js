@@ -300,7 +300,7 @@ export function renderSingleSessionHtml({ room, nodeId }) {
     let curRelDir = '';
     let elyfnInstallPath = '/setup/install-pi?async=1';
 
-    $('adminKeyInput').value = sessionStorage.getItem(KEY_ADMIN) || '';
+    $('adminKeyInput').value = sessionStorage.getItem(KEY_ADMIN) || sessionStorage.getItem('pi_runner_admin_key') || '';
     $('llmKeyInput').value = sessionStorage.getItem(KEY_LLM) || '';
     $('llmEnvSelect').value = sessionStorage.getItem(KEY_LLM_ENV) || 'DEEPSEEK_API_KEY';
     $('adminKeyInput').addEventListener('input', (e) => sessionStorage.setItem(KEY_ADMIN, e.target.value));

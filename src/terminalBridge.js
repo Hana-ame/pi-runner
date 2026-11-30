@@ -29,21 +29,45 @@ function isPython3PtyAvailable() {
   return cachedPython3Available;
 }
 
-// Inline zero-dependency PTY bridge for POSIX hosts
+// Inline zero-dependency PTY bridge for POSIX hosts with SIGTERM/SIGHUP process-group cleanup
 const PY_PTY_BRIDGE = `
 import os, pty, select, sys, signal
 argv = sys.argv[1:]
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(argv[0], argv)
+
+stop_requested = False
+
+def _kill_child_group(sig):
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+def _on_signal(signum, _frame):
+    global stop_requested
+    stop_requested = True
+    _kill_child_group(signum)
+
+signal.signal(signal.SIGTERM, _on_signal)
+signal.signal(signal.SIGHUP, _on_signal)
+signal.signal(signal.SIGINT, _on_signal)
+
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
 try:
-    while True:
+    while not stop_requested:
         rlist = [fd]
         if stdin_fd is not None:
             rlist.append(stdin_fd)
-        r, _, _ = select.select(rlist, [], [], 0.2)
+        try:
+            r, _, _ = select.select(rlist, [], [], 0.2)
+        except InterruptedError:
+            continue
         if fd in r:
             try:
                 data = os.read(fd, 4096)
@@ -59,13 +83,15 @@ try:
                 inp = b""
             if not inp:
                 stdin_fd = None
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
+                _kill_child_group(signal.SIGTERM)
             else:
                 os.write(fd, inp)
 finally:
+    _kill_child_group(signal.SIGTERM)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
     try:
         _, status = os.waitpid(pid, 0)
         code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else 0
@@ -146,6 +172,7 @@ export class TerminalPassthroughProcess {
       });
     }
     this.child = child;
+    child.stdin?.on('error', () => {});
 
     const emitChunk = (stream, buf) => {
       const raw = buf.toString('utf8');

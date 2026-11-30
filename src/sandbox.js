@@ -6,17 +6,20 @@
  * - Admin mode (`mode === 'admin'`) is intentionally high-privilege (unrestricted tools/workdir by default;
  *   admins may optionally attach stop conditions, tool profiles, or runtime LLM API keys).
  * - Guest / Public Restricted mode (`mode === 'public'`) is strictly restricted:
- *   - Tool profile is clamped to an explicit allowlist (`none` or `readonly`); never falls through to `bash`/`write`.
+ *   - When running under `bwrap`, tool profile is clamped to an explicit allowlist (`none` or `readonly`).
+ *   - When `bwrap` is unavailable (`sandboxMode=auto` degraded to `direct`, or `direct`), guest `toolProfile`
+ *     is ALWAYS forced to `'none'` (never falls back to `readonly` `read,grep,find,ls` on the host filesystem).
  *   - Always runs in an ephemeral isolated workspace with `--no-session`.
  *   - Strips Atlas/Workshop admin secrets & GitHub tokens from child env.
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { IS_WINDOWS, resolveCrossPlatformSpawn } from './platform.js';
 
-const SENSITIVE_ENV_DENY = new Set([
+export const SENSITIVE_ENV_DENY = new Set([
   'PI_ADMIN_KEY',
   'AGENT_API_KEY',
   'ATLAS_AGENT_API_KEY',
@@ -76,7 +79,11 @@ export function isBwrapAvailable(bwrapPath = 'bwrap') {
   if (IS_WINDOWS) return false;
   if (cachedBwrapAvailable !== null) return cachedBwrapAvailable;
   try {
-    const res = spawnSync(bwrapPath, ['--version'], { stdio: 'ignore', timeout: 2000 });
+    const res = spawnSync(bwrapPath, ['--version'], {
+      stdio: 'ignore',
+      timeout: 2000,
+      env: buildHostCliChildEnv(process.env, os.tmpdir()),
+    });
     cachedBwrapAvailable = res.status === 0;
   } catch {
     cachedBwrapAvailable = false;
@@ -95,6 +102,7 @@ export function probePiBinary(piPath = 'pi') {
       timeout: 3000,
       shell: spec.shell,
       windowsHide: spec.windowsHide,
+      env: buildHostCliChildEnv(process.env, os.tmpdir()),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (res.error && res.error.code === 'ENOENT') {
@@ -128,10 +136,6 @@ export function probePiBinary(piPath = 'pi') {
 }
 
 /**
- * Strict guest/public tool profile allowlist.
- * Never allows unknown values to fall through to unrestricted Pi tools (`bash`, `write`, `edit`).
- */
-/**
  * Probes whether the host `agy` (Antigravity CLI) binary is installed and executable.
  */
 export function probeAgyBinary(agyPath = 'agy') {
@@ -140,6 +144,7 @@ export function probeAgyBinary(agyPath = 'agy') {
     const res = spawnSync(spec.cmd, spec.args, {
       shell: spec.shell,
       windowsHide: spec.windowsHide,
+      env: buildHostCliChildEnv(process.env, os.tmpdir()),
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -170,9 +175,6 @@ export function probeAgyBinary(agyPath = 'agy') {
 }
 
 /**
- * Builds sanitized child env for `agy` CLI (strips workshop admin secrets, optionally inherits host HOME for OAuth keyring).
- */
-/**
  * Generic CLI binary probe supporting both native executables and `.js`/`.mjs` scripts.
  */
 export function probeCliBinary(name, binPath, installHint = '') {
@@ -183,6 +185,7 @@ export function probeCliBinary(name, binPath, installHint = '') {
       timeout: 3000,
       shell: spec.shell,
       windowsHide: spec.windowsHide,
+      env: buildHostCliChildEnv(process.env, os.tmpdir()),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (res.error && res.error.code === 'ENOENT') {
@@ -211,7 +214,7 @@ export function probeCliBinary(name, binPath, installHint = '') {
 }
 
 /**
- * Builds sanitized child env for host coding-agent CLIs (`agy`, `codebuddy`, `qoder`, `zcode`, `dsh`).
+ * Builds sanitized child env for host coding-agent CLIs (`agy`, `codebuddy`, `qoder`, `zcode`, `dsh`, etc.).
  * Strips workshop admin secrets while passing through safe provider auth env vars & host HOME.
  */
 export function buildHostCliChildEnv(hostEnv, workspaceDir, extraAllowKeys = [], runtimeLlmOverride = null, inheritHostHome = true) {
@@ -249,10 +252,17 @@ export function buildAgyChildEnv(hostEnv, workspaceDir, extraAllowKeys = [], run
   return env;
 }
 
-export function resolveGuestToolsArg(toolProfile) {
+/**
+ * Strict guest/public tool profile allowlist.
+ * - When `isolated !== 'bwrap'` (i.e. degraded to `direct`), ALWAYS returns `''` (`none`)
+ *   so guests can never read arbitrary host files via `read/grep/find/ls`.
+ * - When `isolated === 'bwrap'`, allows `'none'` (`''`) or clamps to `'readonly'` (`read,grep,find,ls`).
+ */
+export function resolveGuestToolsArg(toolProfile, { isolated = 'bwrap' } = {}) {
+  if (isolated !== 'bwrap') return '';
   const normalized = String(toolProfile || 'readonly').trim().toLowerCase();
   if (normalized === 'none') return '';
-  // Default and any unrecognized profile in guest mode is strictly clamped to readonly
+  // Default and any unrecognized profile in bwrap guest mode is strictly clamped to readonly
   return 'read,grep,find,ls';
 }
 
@@ -296,19 +306,6 @@ export function buildSanitizedChildEnv(
 
 /**
  * Atlas tool injection.
- *
- * pi >= 1.7.0 has built-in MCP support: it reads project servers from
- * `.pi/mcp.json` and user servers from `~/.pi/agent/mcp.json`, then exposes
- * each server's tools to the model as `mcp__<server>__<tool>`.
- *
- * Older pi builds (<= 0.85.x) shipped without MCP and ignored `.pi/mcp.json`;
- * for those we used to materialize a project extension that hand-rolled a
- * stdio JSON-RPC client. That workaround is gone — the extension was an
- * injection artifact, and native MCP is both simpler and update-safe.
- *
- * Project config is only read after project trust is granted. pi-runner starts
- * pi with `defaultProjectTrust: "always"` (see ~/.pi/agent/settings.json), so
- * the workspace `.pi/mcp.json` is honoured.
  */
 export function getWorkspaceMcpConfigPath(workspaceDir) {
   return path.join(workspaceDir, '.pi', 'mcp.json');
@@ -325,10 +322,10 @@ export function hasWorkspaceMcpConfig(workspaceDir) {
   }
 }
 
-
 export function writeWorkspaceMcpConfig(workspaceDir, config) {
   const mcpPath = getWorkspaceMcpConfigPath(workspaceDir);
-  fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
+  const piDir = path.dirname(mcpPath);
+  fs.mkdirSync(piDir, { recursive: true });
   let existing = {};
   if (fs.existsSync(mcpPath)) {
     try {
@@ -338,12 +335,13 @@ export function writeWorkspaceMcpConfig(workspaceDir, config) {
     }
   }
   const mcpServers = existing.mcpServers && typeof existing.mcpServers === 'object' ? { ...existing.mcpServers } : {};
+  // Only include explicitly scoped Atlas MCP fields; never leak PI_ADMIN_KEY or other host secrets.
   const env = {};
   if (config.atlasBaseUrl) {
-    env.ATLAS_BASE_URL = config.atlasBaseUrl;
+    env.ATLAS_BASE_URL = String(config.atlasBaseUrl);
   }
   if (config.atlasAgentApiKey) {
-    env.AGENT_API_KEY = config.atlasAgentApiKey;
+    env.AGENT_API_KEY = String(config.atlasAgentApiKey);
   }
   mcpServers.atlas = {
     type: 'stdio',
@@ -353,7 +351,19 @@ export function writeWorkspaceMcpConfig(workspaceDir, config) {
     description: 'Atlas Hybrid Canvas MCP server for inspecting and editing rooms/widgets/edges.',
   };
   const next = { ...existing, mcpServers };
-  fs.writeFileSync(mcpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(mcpPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+
+  // Ensure `.pi/.gitignore` ignores `mcp.json` so workspace git commits do not accidentally leak keys
+  try {
+    const gitignorePath = path.join(piDir, '.gitignore');
+    const existingIgnore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+    if (!existingIgnore.split(/\r?\n/).some((l) => l.trim() === 'mcp.json')) {
+      const prefix = existingIgnore && !existingIgnore.endsWith('\n') ? '\n' : '';
+      fs.writeFileSync(gitignorePath, `${existingIgnore}${prefix}# Auto-generated by pi-runner: do not commit MCP secrets\nmcp.json\n`, 'utf8');
+    }
+  } catch {
+    // non-fatal if .gitignore cannot be written
+  }
 
   return mcpPath;
 }
@@ -368,7 +378,7 @@ export function removeWorkspaceMcpConfig(workspaceDir) {
       if (Object.keys(existing.mcpServers).length === 0) {
         fs.rmSync(mcpPath, { force: true });
       } else {
-        fs.writeFileSync(mcpPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+        fs.writeFileSync(mcpPath, `${JSON.stringify(existing, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
       }
       return true;
     }
@@ -377,7 +387,6 @@ export function removeWorkspaceMcpConfig(workspaceDir) {
     return true;
   }
   return false;
-
 }
 
 /**
@@ -399,11 +408,27 @@ export function buildPiSpawnSpec({
   fs.mkdirSync(workspaceDir, { recursive: true });
   if (sessionDir) fs.mkdirSync(sessionDir, { recursive: true });
 
+  // Determine sandbox availability FIRST so degraded direct guest runs can enforce toolProfile='none'
+  const bwrapAvailable = isBwrapAvailable(config.bwrapPath);
+  if (config.sandboxMode === 'bwrap' && mode === 'public' && !bwrapAvailable) {
+    throw new Error(`PI_SANDBOX_MODE=bwrap requires '${config.bwrapPath}' to be installed and runnable (fail-closed)`);
+  }
+
+  const useBwrap =
+    mode === 'public' &&
+    (config.sandboxMode === 'bwrap' || (config.sandboxMode === 'auto' && bwrapAvailable));
+  const effectiveIsolated = useBwrap && bwrapAvailable ? 'bwrap' : 'direct';
+
   const piArgs = ['--mode', 'rpc'];
   if (mode === 'public') {
     piArgs.push('--no-session');
-    // Strict guest allowlist: never fall through to unrestricted tools
-    piArgs.push('--tools', resolveGuestToolsArg(toolProfile));
+    // P0-1: When guest runs without bwrap (auto->direct or direct), force toolProfile='none'
+    // so guests can NEVER use read/grep/find/ls to read host files.
+    const guestTools = resolveGuestToolsArg(
+      effectiveIsolated === 'bwrap' ? toolProfile : 'none',
+      { isolated: effectiveIsolated }
+    );
+    piArgs.push('--tools', guestTools);
   } else {
     if (sessionDir) piArgs.push('--session-dir', sessionDir);
     if (sessionName) piArgs.push('--name', sessionName);
@@ -418,9 +443,6 @@ export function buildPiSpawnSpec({
   if (provider) piArgs.push('--provider', provider);
   if (model) piArgs.push('--model', model);
   if (extraPiArgs.length > 0) piArgs.push(...extraPiArgs);
-  // Optional: extra pi CLI args via env (e.g. PI_EXTRA_ARGS="--extension /path/to/ext.mjs").
-  // Lets host deployments load custom pi extensions (e.g. Atlas canvas reflexive tools)
-  // without touching pi-runner code. Parsed as a single shell-like string split on spaces.
   const envExtra = String(process.env.PI_EXTRA_ARGS || '').trim();
   if (envExtra) {
     piArgs.push(...envExtra.split(/\s+/).filter(Boolean));
@@ -428,7 +450,6 @@ export function buildPiSpawnSpec({
 
   let env;
   if (mode === 'admin' && inheritHostHome) {
-    // Admin on host may intentionally reuse host ~/.pi auth/config while still stripping workshop admin secrets
     env = buildSanitizedChildEnv(process.env, workspaceDir, config.allowEnvKeys, runtimeLlmOverride);
     if (process.env.HOME) env.HOME = process.env.HOME;
     if (process.env.XDG_CONFIG_HOME) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
@@ -441,16 +462,6 @@ export function buildPiSpawnSpec({
       mode === 'admin' ? runtimeLlmOverride : null
     );
   }
-
-  // Only enforce bwrap isolation on guest mode or when explicitly requested
-  const bwrapAvailable = isBwrapAvailable(config.bwrapPath);
-  if (config.sandboxMode === 'bwrap' && mode === 'public' && !bwrapAvailable) {
-    throw new Error(`PI_SANDBOX_MODE=bwrap requires '${config.bwrapPath}' to be installed and runnable (fail-closed)`);
-  }
-
-  const useBwrap =
-    mode === 'public' &&
-    (config.sandboxMode === 'bwrap' || (config.sandboxMode === 'auto' && bwrapAvailable));
 
   if (useBwrap && bwrapAvailable) {
     const bwrapArgs = [

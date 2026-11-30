@@ -32,65 +32,70 @@ export function isAuthorizedAdmin(req, configuredAdminKey) {
   return timingSafeSecretEqual(provided, configuredAdminKey);
 }
 
+function isLoopbackIp(ip) {
+  if (!ip) return false;
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
+}
+
+function isTrustedProxyPeer(socketIp, trustedProxies = []) {
+  if (!socketIp || socketIp === 'unknown') return false;
+  if (isLoopbackIp(socketIp)) return true;
+  if (Array.isArray(trustedProxies) && trustedProxies.length > 0) {
+    for (const p of trustedProxies) {
+      if (normalizeIpCandidate(p) === socketIp) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Resolve the trustworthy client IP for rate limiting and progressive lockout.
  *
- * SECURITY (XFF spoofing bypasses IP lockout + rate limiting):
- * `X-Forwarded-For` is a client-appendable list. An attacker sending
- * `X-Forwarded-For: 1.1.1.1` through our Nginx (`$proxy_add_x_forwarded_for`)
- * produces `1.1.1.1, <real-ip>`. Reading index 0 therefore returns an
- * attacker-controlled value, and rotating it per request fully bypasses both
- * the progressive admin lockout and the public rate limiter.
- *
- * Trust order (most trustworthy first):
- *   1. `X-Real-IP`  — Nginx overwrites this with `$remote_addr`, so the client
- *      cannot influence it. This is the primary source in the shipped topology.
- *   2. `X-Forwarded-For` rightmost N entries — when deployed behind N trusted
- *      proxies (TRUST_PROXY_HOPS), the real client sits at `length - hops`.
- *      Never trust index 0 unless hops >= list length.
- *   3. `req.socket.remoteAddress` — direct connection, no proxy.
+ * SECURITY (X-Real-IP / X-Forwarded-For spoofing):
+ * Forwarding headers (`X-Real-IP`, `X-Forwarded-For`) are ONLY trusted when BOTH:
+ *   1. `trustProxyHops > 0`, AND
+ *   2. `req.socket.remoteAddress` is a trusted proxy peer (loopback or explicitly listed
+ *      in `trustedProxies`).
+ * Otherwise, we always return the direct socket peer address so direct clients cannot
+ * spoof `X-Real-IP` or `X-Forwarded-For` to bypass IP lockouts or rate limits.
  *
  * @param {object} req Incoming HTTP request.
- * @param {{ trustProxyHops?: number }} [opts]
- *   Number of trusted reverse proxies in front of pi-runner.
- *   `0` (default) means: trust `X-Real-IP` (set by our own Nginx) but never
- *   guess from XFF; fall back to the socket address.
+ * @param {{ trustProxyHops?: number, trustedProxies?: string[] }} [opts]
  * @returns {string} Best-effort client IP, or 'unknown'.
  */
 export function getClientIp(req, opts = {}) {
   const trustProxyHops = Number.isInteger(opts.trustProxyHops) && opts.trustProxyHops >= 0
     ? opts.trustProxyHops
     : 0;
+  const trustedProxies = Array.isArray(opts.trustedProxies) ? opts.trustedProxies : [];
 
-  const headers = req?.headers || {};
+  const rawSocketIp = req?.socket?.remoteAddress;
+  const socketIp = typeof rawSocketIp === 'string' && rawSocketIp.trim()
+    ? normalizeIpCandidate(rawSocketIp.trim())
+    : 'unknown';
 
-  // 1. X-Real-IP is written by Nginx ($remote_addr) and cannot be forged
-  //    through the proxy chain, unlike XFF which preserves client input.
-  const realIp = headers['x-real-ip'];
-  if (typeof realIp === 'string' && realIp.trim()) {
-    return normalizeIpCandidate(realIp.trim());
-  }
+  const canTrustProxyHeaders = trustProxyHops > 0 && isTrustedProxyPeer(socketIp, trustedProxies);
+  if (canTrustProxyHeaders) {
+    const headers = req?.headers || {};
 
-  const xff = headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const parts = xff.split(',').map((p) => p.trim()).filter(Boolean);
-    // Only trust an entry we know was appended by one of our own proxies:
-    // walk back `trustProxyHops` from the right. With hops=0 we refuse to
-    // guess from XFF at all (see fallback below).
-    if (parts.length > 0 && trustProxyHops > 0) {
-      const idx = Math.max(0, parts.length - trustProxyHops);
-      return normalizeIpCandidate(parts[idx]);
+    // 1. X-Real-IP is written by Nginx ($remote_addr) and cannot be forged
+    //    through a trusted proxy chain, unlike XFF which preserves client input.
+    const realIp = headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return normalizeIpCandidate(realIp.trim());
     }
-    // hops == 0: XFF exists but nothing vouches for it. Do NOT use index 0.
-    // Fall through to the socket address, which the proxy layer controls.
+
+    const xff = headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((p) => p.trim()).filter(Boolean);
+      if (parts.length > 0) {
+        const idx = Math.max(0, parts.length - trustProxyHops);
+        return normalizeIpCandidate(parts[idx]);
+      }
+    }
   }
 
-  const socketIp = req?.socket?.remoteAddress;
-  if (typeof socketIp === 'string' && socketIp.trim()) {
-    return normalizeIpCandidate(socketIp.trim());
-  }
-
-  return 'unknown';
+  return socketIp;
 }
 
 /**
@@ -124,16 +129,23 @@ export function createAuthFailureGuard({
   maxFreeAttempts = 3,
   lockoutScheduleSec = [60, 300, 900],
   resetWindowMs = 30 * 60_000,
+  maxEntries = 10_000,
 } = {}) {
   /** @type {Map<string, { failures: number, lockedUntil: number, lastFailureAt: number }>} */
   const records = new Map();
 
   function pruneIfNeeded(now) {
-    if (records.size <= 2000) return;
+    if (records.size < maxEntries) return;
     for (const [ip, rec] of records.entries()) {
       if (now - rec.lastFailureAt > resetWindowMs && now >= rec.lockedUntil) {
         records.delete(ip);
       }
+    }
+    // Hard upper bound eviction (FIFO oldest entries) to prevent unbounded memory growth
+    while (records.size >= maxEntries) {
+      const oldestKey = records.keys().next().value;
+      if (oldestKey === undefined) break;
+      records.delete(oldestKey);
     }
   }
 
@@ -156,8 +168,10 @@ export function createAuthFailureGuard({
     },
 
     recordFailure(ip, now = Date.now()) {
-      pruneIfNeeded(now);
       let rec = records.get(ip);
+      if (!rec) {
+        pruneIfNeeded(now);
+      }
       if (!rec || now - rec.lastFailureAt > resetWindowMs) {
         rec = { failures: 0, lockedUntil: 0, lastFailureAt: now };
         records.set(ip, rec);
@@ -203,7 +217,7 @@ export function sanitizeIdentifier(raw, allowSlash = false) {
   return segments.join('/');
 }
 
-export function createRateLimiter(maxPerMinute) {
+export function createRateLimiter(maxPerMinute, { maxEntries = 10_000 } = {}) {
   const buckets = new Map();
   const windowMs = 60_000;
 
@@ -211,6 +225,18 @@ export function createRateLimiter(maxPerMinute) {
     const now = Date.now();
     let hits = buckets.get(key);
     if (!hits) {
+      if (buckets.size >= maxEntries) {
+        for (const [k, arr] of buckets.entries()) {
+          if (arr.length === 0 || now - arr[arr.length - 1] >= windowMs) {
+            buckets.delete(k);
+          }
+        }
+        while (buckets.size >= maxEntries) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          buckets.delete(oldestKey);
+        }
+      }
       hits = [];
       buckets.set(key, hits);
     }
@@ -221,13 +247,6 @@ export function createRateLimiter(maxPerMinute) {
       return { allowed: false, remaining: 0, retryAfterSec: Math.ceil((windowMs - (now - hits[0])) / 1000) };
     }
     hits.push(now);
-    if (buckets.size > 2000) {
-      for (const [k, arr] of buckets.entries()) {
-        if (arr.length === 0 || now - arr[arr.length - 1] >= windowMs) {
-          buckets.delete(k);
-        }
-      }
-    }
     return { allowed: true, remaining: maxPerMinute - hits.length, retryAfterSec: 0 };
   };
 }
