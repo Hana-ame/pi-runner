@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config.js';
@@ -1704,11 +1705,23 @@ test('SECURITY & RELIABILITY: fail-closed key enforcement, P0-1/P0-2/P1/P2 harde
       const healthResp = await fetch(`${base}/pi/health`);
       assert.equal(healthResp.headers.get('access-control-allow-origin'), null);
 
-      // P1-5: IPv6 Host header allowed & disallowed Host rejected
-      const ipv6Res = await fetch(`${base}/pi/health`, { headers: { Host: '[2001:db8::1]:4000' } });
-      assert.equal(ipv6Res.status, 200);
-      const badHostRes = await fetch(`${base}/pi/health`, { headers: { Host: 'evil.attacker.com' } });
-      assert.equal(badHostRes.status, 403);
+      // P1-5: Host allowlist must be enforced against the raw Host header.
+      // fetch/undici derives Host from the URL and silently ignores an explicit
+      // Host header, so a raw http.request is required to actually exercise it.
+      const rawHostGet = (hostValue) =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            { host: '127.0.0.1', port, path: '/pi/health', method: 'GET', headers: { Host: hostValue } },
+            (res) => {
+              res.resume();
+              res.on('end', () => resolve(res.statusCode));
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+      assert.equal(await rawHostGet('[2001:db8::1]:4000'), 200);
+      assert.equal(await rawHostGet('evil.attacker.com'), 403);
     } finally {
       await closeAll();
     }
