@@ -451,3 +451,28 @@ test('terminal-resize route, UI standalonePreview fix, and terminal HTML XSS/hea
     await ctx.close();
   }
 });
+
+test('P0-1/P0-2: buildFnWorkerEnv passes builtin PI_FN_* URLs/key while stripping admin secrets, and default install path uses /fn prefix', async () => {
+  const { buildFnWorkerEnv } = await import('../src/fnWorkerPool.js');
+  const { loadConfig } = await import('../src/config.js');
+  const env = buildFnWorkerEnv({
+    PI_ADMIN_KEY: 'super-secret-admin',
+    PI_FN_ADMIN_KEY: 'super-secret-fn-admin',
+    PI_FN_EXEC_KEY: 'super-secret-exec',
+    PI_FN_ATLAS_URL: 'http://workshop:8080',
+    PI_FN_GIT_GATEWAY_URL: 'http://workshop:8080',
+    PI_FN_PI_RUNNER_URL: 'http://127.0.0.1:4000',
+    PI_FN_PI_ADMIN_KEY: 'scoped-fn-key',
+    PI_FN_USER_CUSTOM: 'ok',
+  });
+  assert.equal(env.PI_ADMIN_KEY, undefined);
+  assert.equal(env.PI_FN_ADMIN_KEY, undefined);
+  assert.equal(env.PI_FN_EXEC_KEY, undefined);
+  assert.equal(env.PI_FN_ATLAS_URL, 'http://workshop:8080');
+  assert.equal(env.PI_FN_GIT_GATEWAY_URL, 'http://workshop:8080');
+  assert.equal(env.PI_FN_PI_RUNNER_URL, 'http://127.0.0.1:4000');
+  assert.equal(env.PI_FN_PI_ADMIN_KEY, 'scoped-fn-key');
+  assert.equal(env.PI_FN_USER_CUSTOM, 'ok');
+  const cfg = loadConfig({});
+  assert.equal(cfg.elyfnInstallPath, '/fn/setup/install-pi?async=1');
+});

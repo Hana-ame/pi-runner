@@ -117,7 +117,7 @@ export function loadConfig(env = process.env) {
     atlasAgentApiKey: String(env.ATLAS_AGENT_API_KEY || env.AGENT_API_KEY || '').trim(),
     atlasMcpCmd: String(env.ATLAS_MCP_CMD || 'node').trim(),
     atlasMcpArgs,
-    elyfnInstallPath: String(env.PI_FN_INSTALL_PI_PATH || env.ELYFN_INSTALL_PI_PATH || '/setup/install-pi?async=1').trim(),
+    elyfnInstallPath: String(env.PI_FN_INSTALL_PI_PATH || env.ELYFN_INSTALL_PI_PATH || '/fn/setup/install-pi?async=1').trim(),
     // Built-in JS/TS function engine (migrated from elyfn, backed by reusable child-process worker pools)
     // Prefer PI_FN_* and fall back to legacy ELYFN_* env vars.
     fnBaseDir: path.resolve(env.PI_FN_BASE_DIR || env.ELYFN_BASE_DIR || path.join(dataDir, 'functions')),

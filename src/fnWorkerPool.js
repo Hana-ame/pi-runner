@@ -47,7 +47,14 @@ export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platfo
     if (value === undefined) continue;
     const upperKey = key.toUpperCase();
     const isSafeBase = SAFE_BASE_ENV_UPPER.has(upperKey);
+    const isBuiltinFnVar =
+      upperKey === 'PI_FN_ATLAS_URL' ||
+      upperKey === 'PI_FN_GIT_GATEWAY_URL' ||
+      upperKey === 'PI_FN_PI_RUNNER_URL' ||
+      upperKey === 'PI_FN_PI_ADMIN_KEY' ||
+      upperKey === 'PI_FN_ALLOWED_HOSTS';
     const isFnPrefixed =
+      isBuiltinFnVar ||
       key.startsWith('PI_FN_USER_') ||
       key.startsWith('ELYFN_FN_') ||
       (platform === 'win32' && (upperKey.startsWith('PI_FN_USER_') || upperKey.startsWith('ELYFN_FN_')));
