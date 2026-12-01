@@ -276,15 +276,20 @@ export function createFnEngine(config, deps = {}) {
     return next;
   }
 
+  function getEffectiveFnAdminKey() {
+    return config.fnAdminKey || config.adminKey || '';
+  }
+
   function isAdminAuthorized(req) {
-    if (!config.adminKey) return false;
+    const expected = getEffectiveFnAdminKey();
+    if (!expected) return false;
     const provided = extractAdminKey(req);
-    return timingSafeSecretEqual(provided, config.adminKey);
+    return timingSafeSecretEqual(provided, expected);
   }
 
   function requireAdminWithGuard(req, res) {
-    if (!config.adminKey) {
-      sendJson(res, 403, { error: 'Forbidden: PI_ADMIN_KEY is not configured' }, config.corsOrigin);
+    if (!getEffectiveFnAdminKey()) {
+      sendJson(res, 403, { error: 'Forbidden: PI_FN_ADMIN_KEY / PI_ADMIN_KEY is not configured' }, config.corsOrigin);
       return false;
     }
     const clientIp = getClientIp(req, {
@@ -338,9 +343,10 @@ export function createFnEngine(config, deps = {}) {
   function isExecAuthorized(req) {
     if (!config.fnExecKey) return true;
     const provided = extractAdminKey(req);
+    const fnAdmin = getEffectiveFnAdminKey();
     return (
       timingSafeSecretEqual(provided, config.fnExecKey) ||
-      (Boolean(config.adminKey) && timingSafeSecretEqual(provided, config.adminKey))
+      (Boolean(fnAdmin) && timingSafeSecretEqual(provided, fnAdmin))
     );
   }
 

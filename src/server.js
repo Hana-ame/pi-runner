@@ -1202,7 +1202,12 @@ export function createPiRunnerServer(config, deps = {}) {
           config.corsOrigin
         );
       }
-      if (!isAuthorizedAdmin(req, config.adminKey)) {
+      const isFullAdmin = isAuthorizedAdmin(req, config.adminKey);
+      const isScopedFnTrigger =
+        !isFullAdmin &&
+        Boolean(config.fnTriggerKey) &&
+        isAuthorizedAdmin(req, config.fnTriggerKey);
+      if (!isFullAdmin && !isScopedFnTrigger) {
         const failRes = adminAuthGuard.recordFailure(adminIp);
         if (failRes.locked) {
           res.setHeader('Retry-After', String(failRes.retryAfterSec));
@@ -1230,6 +1235,23 @@ export function createPiRunnerServer(config, deps = {}) {
       }
       adminAuthGuard.recordSuccess(adminIp);
 
+      // Scoped function-worker key (`PI_FN_PI_ADMIN_KEY`) may only trigger/observe sessions,
+      // never execute arbitrary shell commands, mutate workspace files, or alter backends.
+      if (isScopedFnTrigger) {
+        const allowedScoped =
+          (method === 'GET' && pathname === '/pi/admin/sessions') ||
+          /^\/pi\/admin\/sessions\/[^/]+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname) ||
+          /^\/pi\/admin\/[^/]+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname);
+        if (!allowedScoped) {
+          return sendJson(
+            res,
+            403,
+            { ok: false, error: 'Forbidden: scoped PI_FN_PI_ADMIN_KEY is not permitted on this admin endpoint' },
+            config.corsOrigin
+          );
+        }
+      }
+
       // List all 6 unified CLI backends and their host availability
       if (method === 'GET' && pathname === '/pi/admin/backends') {
         return sendJson(
@@ -1237,7 +1259,7 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
-            version: '1.2.0',
+            version: '1.3.0',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -1252,7 +1274,7 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
-            version: '1.2.0',
+            version: '1.3.0',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },

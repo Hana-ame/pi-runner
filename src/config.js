@@ -121,6 +121,10 @@ export function loadConfig(env = process.env) {
     // Built-in JS/TS function engine (migrated from elyfn, backed by reusable child-process worker pools)
     // Prefer PI_FN_* and fall back to legacy ELYFN_* env vars.
     fnBaseDir: path.resolve(env.PI_FN_BASE_DIR || env.ELYFN_BASE_DIR || path.join(dataDir, 'functions')),
+    // Independent function-management admin key (falls back to PI_ADMIN_KEY only when unset)
+    fnAdminKey: String(env.PI_FN_ADMIN_KEY || env.ELYFN_ADMIN_KEY || env.PI_ADMIN_KEY || '').trim(),
+    // Scoped trigger key passed to function workers (allows session prompt/status only, never /exec or /files)
+    fnTriggerKey: String(env.PI_FN_PI_ADMIN_KEY || '').trim(),
     fnExecKey: String(env.PI_FN_EXEC_KEY || env.ELYFN_EXEC_KEY || '').trim(),
     fnMinWorkers: parseNonNegativeInt(env.PI_FN_MIN_WORKERS, 1, 16),
     fnMaxConcurrency: parsePositiveInt(env.PI_FN_MAX_CONCURRENCY || env.ELYFN_MAX_CONCURRENCY, 8, 1, 64),

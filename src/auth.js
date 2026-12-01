@@ -37,12 +37,39 @@ function isLoopbackIp(ip) {
   return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
 }
 
+function ipv4ToUint32(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    out = (out << 8) | n;
+  }
+  return out >>> 0;
+}
+
+function ipMatchesCidr(ip, rule) {
+  const slash = rule.indexOf('/');
+  if (slash === -1) return normalizeIpCandidate(rule) === ip;
+  const netStr = normalizeIpCandidate(rule.slice(0, slash));
+  const prefix = Number(rule.slice(slash + 1));
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+  const ipNum = ipv4ToUint32(ip);
+  const netNum = ipv4ToUint32(netStr);
+  if (ipNum === null || netNum === null) return false;
+  if (prefix === 0) return true;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  return (ipNum & mask) === (netNum & mask);
+}
+
 function isTrustedProxyPeer(socketIp, trustedProxies = []) {
   if (!socketIp || socketIp === 'unknown') return false;
   if (isLoopbackIp(socketIp)) return true;
   if (Array.isArray(trustedProxies) && trustedProxies.length > 0) {
     for (const p of trustedProxies) {
-      if (normalizeIpCandidate(p) === socketIp) return true;
+      if (typeof p === 'string' && ipMatchesCidr(socketIp, p.trim())) return true;
     }
   }
   return false;

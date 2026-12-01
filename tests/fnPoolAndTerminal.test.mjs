@@ -476,3 +476,27 @@ test('P0-1/P0-2: buildFnWorkerEnv passes builtin PI_FN_* URLs/key while strippin
   const cfg = loadConfig({});
   assert.equal(cfg.elyfnInstallPath, '/fn/setup/install-pi?async=1');
 });
+
+
+test('auth: getClientIp matches IPv4 CIDR in trustedProxies (e.g. Docker 172.16.0.0/12)', async () => {
+  const { getClientIp } = await import('../src/auth.js');
+  const ip = getClientIp(
+    {
+      socket: { remoteAddress: '::ffff:172.18.0.2' },
+      headers: { 'x-forwarded-for': '9.9.9.9, 203.0.113.55' },
+    },
+    { trustProxyHops: 1, trustedProxies: ['172.16.0.0/12'] }
+  );
+  assert.equal(ip, '203.0.113.55');
+});
+
+test('config: loadConfig reads independent fnAdminKey and scoped fnTriggerKey', async () => {
+  const { loadConfig } = await import('../src/config.js');
+  const cfg = loadConfig({
+    PI_ADMIN_KEY: 'global-admin-secret-123456',
+    PI_FN_ADMIN_KEY: 'fn-only-admin-secret-123456',
+    PI_FN_PI_ADMIN_KEY: 'scoped-trigger-secret-123456',
+  });
+  assert.equal(cfg.fnAdminKey, 'fn-only-admin-secret-123456');
+  assert.equal(cfg.fnTriggerKey, 'scoped-trigger-secret-123456');
+});
