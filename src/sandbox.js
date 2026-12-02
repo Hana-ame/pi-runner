@@ -136,7 +136,7 @@ export function probePiBinary(piPath = 'pi') {
       installHint:
         res.status === 0
           ? ''
-          : '宿主机 pi CLI 执行异常，请检查 PI_PATH 或重新安装 @earendil-works/pi-coding-agent。',
+          : '宿主机 pi CLI 执行异常，请检查 PI_BIN_PATH 或重新安装 @earendil-works/pi-coding-agent。',
     };
   } catch {
     return {
