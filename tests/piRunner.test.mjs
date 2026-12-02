@@ -1479,7 +1479,7 @@ rl.on('line', (line) => {
 
   try {
     const bList = await fetch(`${base}/pi/admin/backends`, { headers: { 'X-Pi-Admin-Key': 'v110-admin-key-12345' } }).then((r) => r.json());
-    assert.equal(Object.keys(bList.backends).length, 12);
+    assert.equal(Object.keys(bList.backends).length, 13);
     for (const id of ['claude', 'codex', 'muse', 'opencode', 'cursor', 'kiro']) {
       assert.equal(bList.backends[id].installed, true, `${id} should be detected`);
     }

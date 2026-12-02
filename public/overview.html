@@ -914,6 +914,22 @@
         <option value="qoder">qoder</option>
         <option value="zcode">zcode</option>
         <option value="muse">muse</option>
+        <option value="remote-runner">remote-runner（另一台 pi-runner）</option>
+      </select>
+      <select id="newRemoteBackend" title="远端 pi-runner 目标后端" style="display:none;">
+        <option value="">远端默认后端</option>
+        <option value="pi">远端 → pi</option>
+        <option value="agy">远端 → agy</option>
+        <option value="claude">远端 → claude</option>
+        <option value="codex">远端 → codex</option>
+        <option value="dsh">远端 → dsh</option>
+        <option value="opencode">远端 → opencode</option>
+        <option value="cursor">远端 → cursor</option>
+        <option value="kiro">远端 → kiro</option>
+        <option value="codebuddy">远端 → codebuddy</option>
+        <option value="qoder">远端 → qoder</option>
+        <option value="zcode">远端 → zcode</option>
+        <option value="muse">远端 → muse</option>
       </select>
       <input id="newPrompt" placeholder="可选：首条 Prompt（留空则仅打开对话页）" style="flex:1;min-width:200px;" />
       <button id="btnCreateSession" class="primary" type="button">启动 / 进入 ↗</button>
@@ -2007,11 +2023,21 @@
       $('chatModalInput').value = '';
     });
 
+    const newBackendEl = $('newBackend');
+    const newRemoteBackendEl = $('newRemoteBackend');
+    if (newBackendEl && newRemoteBackendEl) {
+      const syncRemoteVis = () => {
+        newRemoteBackendEl.style.display = newBackendEl.value === 'remote-runner' ? '' : 'none';
+      };
+      newBackendEl.addEventListener('change', syncRemoteVis);
+      syncRemoteVis();
+    }
     const btnCreateSession = $('btnCreateSession');
     if (btnCreateSession && BOOT.room) {
       btnCreateSession.addEventListener('click', async () => {
         const nodeId = ($('newNodeId')?.value || '').trim() || ('node-' + String(sessions.length + 1));
         const backend = $('newBackend')?.value || 'pi';
+        const remoteBackend = backend === 'remote-runner' ? ($('newRemoteBackend')?.value || '') : '';
         const promptText = ($('newPrompt')?.value || '').trim();
         const encRoom = BOOT.room.split('/').map(encodeURIComponent).join('/');
         const targetChatUrl = '/pi/ui/' + encRoom + '/' + encodeURIComponent(nodeId);
@@ -2057,7 +2083,7 @@
             await fetch('/pi/admin/' + encRoom + '/' + encodeURIComponent(nodeId) + '/prompt', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'X-Pi-Admin-Key': adminKey },
-              body: JSON.stringify({ message: promptText, backend }),
+              body: JSON.stringify(remoteBackend ? { message: promptText, backend, remoteBackend } : { message: promptText, backend }),
             });
             if ($('newNodeId')) $('newNodeId').value = '';
             if ($('newPrompt')) $('newPrompt').value = '';

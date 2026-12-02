@@ -20,7 +20,18 @@ export function createAdminRouteHandler(deps) {
     getClientIp,
     getOrCreateAdminSession,
     getSessionDir,
+    getSessionConfigDir,
+    getSessionConfigRoot,
     getSessionKey,
+    loadSessionConfig,
+    saveSessionConfig,
+    listPersistedSessions,
+    resolveRemotePeer,
+    runRemoteRunnerOnce,
+    proxyRemoteWorkspaceRequest,
+    parseHopCount,
+    MAX_REMOTE_HOPS,
+    fetcher,
     getTerminalPtyBackend,
     globalMuxEvents,
     globalMuxSubscribers,
@@ -201,26 +212,121 @@ export function createAdminRouteHandler(deps) {
           }
         }
         const now = Date.now();
+        const activeKeys = new Set();
         const list = Array.from(adminSessions.values())
           .filter((s) => !roomFilter || s.room === roomFilter)
-          .map((s) =>
-          buildSessionOverviewItem(
-            s.trace,
-            {
-              backend: s.backend,
-              protocol: s.protocol,
-              status: s.status,
-              isolated: s.isolated,
-              turnCount: s.turnCount,
-              atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
-              pendingUiCount: s.pendingUiRequests.size,
-              lastActivityAt: s.lastActivityAt,
-              modifiedFiles: Array.from(s.modifiedFiles),
-            },
-            now
-          )
-        );
+          .map((s) => {
+            activeKeys.add(s.key);
+            return buildSessionOverviewItem(
+              s.trace,
+              {
+                backend: s.backend,
+                protocol: s.protocol,
+                remotePeerId: s.remotePeerId || '',
+                remoteBackend: s.remoteBackend || '',
+                remoteProtocol: s.remoteProtocol || '',
+                status: s.status,
+                isolated: s.isolated,
+                turnCount: s.turnCount,
+                atlasMcpInjected: hasWorkspaceMcpConfig(s.workspaceDir),
+                pendingUiCount: s.pendingUiRequests.size,
+                lastActivityAt: s.lastActivityAt,
+                modifiedFiles: Array.from(s.modifiedFiles),
+              },
+              now
+            );
+          });
+        const persisted = listPersistedSessions(getSessionConfigRoot(), roomFilter);
+        for (const cfg of persisted) {
+          const pKey = getSessionKey(cfg.room, cfg.nodeId);
+          if (activeKeys.has(pKey)) continue;
+          const ts = Date.parse(cfg.updatedAt || '') || now;
+          list.push({
+            key: pKey,
+            room: cfg.room,
+            nodeId: cfg.nodeId,
+            title: cfg.nodeId,
+            backend: cfg.backend || backendManager.getDefaultBackend() || 'pi',
+            protocol: cfg.protocol || '',
+            remotePeerId: cfg.remotePeerId || '',
+            remoteBackend: cfg.remoteBackend || '',
+            remoteProtocol: cfg.remoteProtocol || '',
+            model: cfg.model || '',
+            provider: cfg.provider || '',
+            status: 'sleeping',
+            active: false,
+            isolated: cfg.protocol === 'remote-http' ? 'remote' : 'direct',
+            turnCount: 0,
+            toolCallCount: 0,
+            createdAt: ts,
+            lastActivityAt: ts,
+            timing: { activeMs: 0, idleMs: 0, wallMs: 0 },
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+            segments: [],
+            modifiedFiles: [],
+          });
+        }
         return sendJson(res, 200, { ok: true, sessions: list }, config.corsOrigin);
+      }
+
+      // Explicitly create/configure a session under a room (`POST /pi/admin/rooms/:room/sessions`)
+      const roomSessionsMatch = pathname.match(/^\/pi\/admin\/rooms\/(.+)\/sessions$/);
+      if (method === 'POST' && roomSessionsMatch) {
+        const room = sanitizeIdentifier(roomSessionsMatch[1], true);
+        if (!room) {
+          return sendJson(res, 400, { ok: false, error: 'Invalid room' }, config.corsOrigin);
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, config.maxBodyBytes);
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' }, config.corsOrigin);
+        }
+        const rawNodeId = String(body.nodeId || body.sessionId || '').trim() || `session-${Date.now().toString(36)}`;
+        const nodeId = sanitizeIdentifier(rawNodeId, false);
+        if (!nodeId) {
+          return sendJson(res, 400, { ok: false, error: 'Invalid nodeId / sessionId' }, config.corsOrigin);
+        }
+        const backend = normalizeBackend(body.backend, backendManager.getDefaultBackend() || 'pi');
+        const backendCfg = backendManager.getBackendConfig(backend);
+        if (backendCfg && backendCfg.enabled === false) {
+          return sendJson(res, 403, { ok: false, error: `Backend '${backend}' is currently disabled` }, config.corsOrigin);
+        }
+        if (typeof body.workdir === 'string' && body.workdir.trim()) {
+          const checkedWorkdir = resolveAllowedWorkdir(body.workdir, allowedWorkdirRoots);
+          if (!checkedWorkdir.ok) {
+            return sendJson(res, checkedWorkdir.status, { ok: false, error: checkedWorkdir.error }, config.corsOrigin);
+          }
+        }
+        const configDir = getSessionConfigDir(room, nodeId);
+        const saved = saveSessionConfig(configDir, {
+          room,
+          nodeId,
+          backend,
+          protocol: typeof body.protocol === 'string' && body.protocol.trim() ? body.protocol.trim().toLowerCase() : (backendCfg?.protocol || ''),
+          provider: typeof body.provider === 'string' ? body.provider : '',
+          model: typeof body.model === 'string' ? body.model : '',
+          effort: typeof body.effort === 'string' ? body.effort : '',
+          agent: typeof body.agent === 'string' ? body.agent : '',
+          permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : (typeof body.agyMode === 'string' ? body.agyMode : ''),
+          autoApprove: typeof body.autoApprove === 'boolean' ? body.autoApprove : (typeof body.dangerouslySkipPermissions === 'boolean' ? body.dangerouslySkipPermissions : undefined),
+          workdir: typeof body.workdir === 'string' ? body.workdir : '',
+          remotePeerId: typeof body.remotePeerId === 'string' ? body.remotePeerId : '',
+          remoteBackend: typeof body.remoteBackend === 'string' ? body.remoteBackend : '',
+          remoteProtocol: typeof body.remoteProtocol === 'string' ? body.remoteProtocol : '',
+        });
+        let started = false;
+        if (body.start === true) {
+          const resSession = getOrCreateAdminSession(room, nodeId, {
+            ...saved,
+            hopCount: parseHopCount(req),
+          });
+          if (!resSession.ok) {
+            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+          }
+          started = true;
+        }
+        return sendJson(res, 201, { ok: true, room, nodeId, started, config: saved }, config.corsOrigin);
       }
 
       // Unified synchronous one-shot CLI endpoint (`/pi/admin/run` + legacy alias `/pi/admin/agy/run`)
@@ -264,6 +370,66 @@ export function createAdminRouteHandler(deps) {
             res,
             400,
             { ok: false, error: 'For pi backend, use /pi/admin/sessions/:room/:nodeId/prompt or /pi/public/:room/:nodeId/run.' },
+            config.corsOrigin
+          );
+        }
+        const hopCount = parseHopCount(req);
+        if (targetBackend === 'remote-runner') {
+          if (hopCount >= MAX_REMOTE_HOPS) {
+            return sendJson(res, 508, { ok: false, error: `Loop detected: X-Pi-Runner-Hop (${hopCount}) reached limit (${MAX_REMOTE_HOPS})` }, config.corsOrigin);
+          }
+          const bCfgRemote = backendManager.getBackendConfig('remote-runner') || {};
+          const peer = resolveRemotePeer(config, typeof body.remotePeerId === 'string' ? body.remotePeerId : '');
+          const remoteUrl = peer.url || bCfgRemote.binPath || config.remoteRunnerUrl || '';
+          const remoteBackend =
+            typeof body.remoteBackend === 'string' && body.remoteBackend.trim()
+              ? body.remoteBackend.trim().toLowerCase()
+              : peer.targetBackend || bCfgRemote.remoteBackend || config.remoteRunnerTargetBackend || '';
+          const remoteProtocol =
+            typeof body.remoteProtocol === 'string' && body.remoteProtocol.trim()
+              ? body.remoteProtocol.trim().toLowerCase()
+              : peer.targetProtocol || bCfgRemote.remoteProtocol || config.remoteRunnerTargetProtocol || '';
+          const result = await runRemoteRunnerOnce({
+            remoteUrl,
+            remoteAdminKey: peer.adminKey || config.remoteRunnerAdminKey || '',
+            message,
+            remoteBackend,
+            remoteProtocol,
+            model: typeof body.model === 'string' ? body.model.trim() : '',
+            effort: typeof body.effort === 'string' ? body.effort.trim() : '',
+            agent: typeof body.agent === 'string' ? body.agent.trim() : '',
+            mode: typeof body.mode === 'string' ? body.mode.trim() : '',
+            permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode.trim() : '',
+            dangerouslySkipPermissions: Boolean(body.dangerouslySkipPermissions),
+            sandbox: Boolean(body.sandbox),
+            printTimeout: typeof body.printTimeout === 'string' ? body.printTimeout.trim() : '',
+            maxTurns: Number(body.maxTurns) > 0 ? Math.floor(Number(body.maxTurns)) : 0,
+            room,
+            nodeId,
+            workdir: typeof body.workdir === 'string' ? body.workdir.trim() : '',
+            newSession: Boolean(body.newSession),
+            conversationId: typeof body.conversationId === 'string' ? body.conversationId.trim() : '',
+            hopCount,
+            timeoutMs: config.remoteRunnerTimeoutMs || 30_000,
+            fetcher,
+          });
+          return sendJson(
+            res,
+            result.ok ? 200 : 502,
+            {
+              ok: result.ok,
+              backend: 'remote-runner',
+              remotePeerId: peer.peerId,
+              remoteBackend: result.remoteBackend || remoteBackend || null,
+              conversationId: result.conversationId || null,
+              status: result.status,
+              response: result.response,
+              error: result.error || null,
+              durationSeconds: result.durationSeconds,
+              numTurns: result.numTurns,
+              usage: result.usage,
+              structuredOutput: result.structuredOutput,
+            },
             config.corsOrigin
           );
         }
@@ -377,9 +543,142 @@ export function createAdminRouteHandler(deps) {
 
       const key = getSessionKey(room, nodeId);
 
+      const reqHopCount = parseHopCount(req);
+      if (reqHopCount >= MAX_REMOTE_HOPS) {
+        return sendJson(res, 508, { ok: false, error: `Loop detected: X-Pi-Runner-Hop (${reqHopCount}) reached limit (${MAX_REMOTE_HOPS})` }, config.corsOrigin);
+      }
+
+      // Per-session independent agent configuration (`GET/PUT /pi/admin/:room/:nodeId/config`)
+      if (action === 'config') {
+        const configDir = getSessionConfigDir(room, nodeId);
+        const existing = adminSessions.get(key);
+        if (method === 'GET') {
+          const saved = loadSessionConfig(configDir);
+          const effectiveBackend = existing?.backend || saved?.backend || backendManager.getDefaultBackend() || 'pi';
+          const bCfg = backendManager.getBackendConfig(effectiveBackend) || {};
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              room,
+              nodeId,
+              active: Boolean(existing && existing.proc && !existing.proc.closed),
+              config: {
+                room,
+                nodeId,
+                backend: effectiveBackend,
+                protocol: existing?.protocol || saved?.protocol || bCfg.protocol || '',
+                provider: saved?.provider || '',
+                model: saved?.model || bCfg.model || '',
+                effort: saved?.effort || bCfg.effort || '',
+                agent: saved?.agent || bCfg.agent || '',
+                permissionMode: saved?.permissionMode || bCfg.permissionMode || '',
+                autoApprove: saved?.autoApprove !== undefined ? saved.autoApprove : Boolean(bCfg.autoApprove),
+                workdir: saved?.workdir || '',
+                remotePeerId: existing?.remotePeerId || saved?.remotePeerId || '',
+                remoteBackend: existing?.remoteBackend || saved?.remoteBackend || '',
+                remoteProtocol: existing?.remoteProtocol || saved?.remoteProtocol || '',
+                updatedAt: saved?.updatedAt || null,
+              },
+            },
+            config.corsOrigin
+          );
+        }
+        if (method === 'PUT') {
+          let body;
+          try {
+            body = await readJsonBody(req, config.maxBodyBytes);
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' }, config.corsOrigin);
+          }
+          if (typeof body.workdir === 'string' && body.workdir.trim()) {
+            const checkedWorkdir = resolveAllowedWorkdir(body.workdir, allowedWorkdirRoots);
+            if (!checkedWorkdir.ok) {
+              return sendJson(res, checkedWorkdir.status, { ok: false, error: checkedWorkdir.error }, config.corsOrigin);
+            }
+          }
+          const prev = loadSessionConfig(configDir) || {};
+          const nextBackend =
+            typeof body.backend === 'string' && body.backend.trim()
+              ? normalizeBackend(body.backend, null)
+              : (prev.backend || existing?.backend || backendManager.getDefaultBackend() || 'pi');
+          if (!nextBackend) {
+            return sendJson(res, 400, { ok: false, error: `Unsupported backend '${body.backend}'` }, config.corsOrigin);
+          }
+          const bCfg = backendManager.getBackendConfig(nextBackend);
+          if (bCfg && bCfg.enabled === false) {
+            return sendJson(res, 403, { ok: false, error: `Backend '${nextBackend}' is currently disabled` }, config.corsOrigin);
+          }
+          const patch = { room, nodeId, backend: nextBackend };
+          if (body.protocol !== undefined) patch.protocol = String(body.protocol || '').trim().toLowerCase();
+          else if (nextBackend !== prev.backend) patch.protocol = bCfg?.protocol || '';
+          if (body.provider !== undefined) patch.provider = body.provider;
+          if (body.model !== undefined) patch.model = body.model;
+          if (body.effort !== undefined) patch.effort = body.effort;
+          if (body.agent !== undefined) patch.agent = body.agent;
+          if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
+          else if (body.agyMode !== undefined) patch.permissionMode = body.agyMode;
+          if (typeof body.autoApprove === 'boolean') patch.autoApprove = body.autoApprove;
+          else if (typeof body.dangerouslySkipPermissions === 'boolean') patch.autoApprove = body.dangerouslySkipPermissions;
+          if (body.workdir !== undefined) patch.workdir = body.workdir;
+          if (body.remotePeerId !== undefined) patch.remotePeerId = body.remotePeerId;
+          if (body.remoteBackend !== undefined) patch.remoteBackend = body.remoteBackend;
+          if (body.remoteProtocol !== undefined) patch.remoteProtocol = body.remoteProtocol;
+
+          const saved = saveSessionConfig(configDir, patch);
+          let restarted = false;
+          if (existing && existing.proc && !existing.proc.closed && body.restart !== false) {
+            clearSessionStopTimer(existing);
+            await existing.proc.shutdown(1000);
+            adminSessions.delete(key);
+            restarted = true;
+          }
+          if (body.start === true || (restarted && body.restart === true)) {
+            const resSession = getOrCreateAdminSession(room, nodeId, { ...saved, hopCount: reqHopCount });
+            if (!resSession.ok) {
+              return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+            }
+          }
+          return sendJson(res, 200, { ok: true, room, nodeId, restarted, config: saved }, config.corsOrigin);
+        }
+      }
+
       // Workspace file browser, optimistic-locked editor CRUD, Git diff, and bounded exec
       if (action === 'files' || action === 'file' || action === 'file/base' || action === 'file/create' || action === 'git' || action === 'exec') {
         const existing = adminSessions.get(key);
+        const savedForWs = existing ? null : loadSessionConfig(getSessionConfigDir(room, nodeId));
+        const isRemoteWs =
+          existing?.protocol === 'remote-http' ||
+          (!existing && savedForWs?.backend === 'remote-runner' && (savedForWs?.protocol || 'remote-http') === 'remote-http');
+        if (isRemoteWs) {
+          const peerId = existing?.remotePeerId || savedForWs?.remotePeerId || 'default';
+          const peer = resolveRemotePeer(config, peerId);
+          const bCfgRemote = backendManager.getBackendConfig('remote-runner') || {};
+          const remoteUrl = existing?.remoteUrl || peer.url || bCfgRemote.binPath || config.remoteRunnerUrl || '';
+          let fwdBody = null;
+          if (method === 'PUT' || method === 'POST') {
+            try {
+              fwdBody = await readJsonBody(req, Math.max(config.maxBodyBytes, 2 * 1024 * 1024));
+            } catch (err) {
+              return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin);
+            }
+          }
+          const proxied = await proxyRemoteWorkspaceRequest({
+            remoteUrl,
+            remoteAdminKey: peer.adminKey || config.remoteRunnerAdminKey || '',
+            room,
+            nodeId,
+            method,
+            action,
+            search: urlObj.search || '',
+            body: fwdBody,
+            hopCount: reqHopCount,
+            timeoutMs: config.remoteRunnerTimeoutMs || 30_000,
+            fetcher,
+          });
+          return sendJson(res, proxied.status, proxied.data, config.corsOrigin);
+        }
         const workspaceDir = existing ? existing.workspaceDir : getAdminWorkspaceDir(room, nodeId);
         if (method === 'GET' && action === 'files') {
           const relPath = urlObj.searchParams.get('path') || '';
@@ -451,6 +750,10 @@ export function createAdminRouteHandler(deps) {
         const resSession = getOrCreateAdminSession(room, nodeId, {
           backend: urlObj.searchParams.get('backend') || '',
           protocol: urlObj.searchParams.get('protocol') || '',
+          remotePeerId: urlObj.searchParams.get('remotePeerId') || '',
+          remoteBackend: urlObj.searchParams.get('remoteBackend') || '',
+          remoteProtocol: urlObj.searchParams.get('remoteProtocol') || '',
+          hopCount: reqHopCount,
         });
         if (!resSession.ok) {
           return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
@@ -492,6 +795,7 @@ export function createAdminRouteHandler(deps) {
         const workspaceDir = session ? session.workspaceDir : getAdminWorkspaceDir(room, nodeId);
         const atlasMcpInjected = hasWorkspaceMcpConfig(workspaceDir);
         if (!session || !session.proc || session.proc.closed) {
+          const savedStateCfg = loadSessionConfig(getSessionConfigDir(room, nodeId));
           return sendJson(
             res,
             200,
@@ -500,6 +804,12 @@ export function createAdminRouteHandler(deps) {
               active: false,
               room,
               nodeId,
+              backend: savedStateCfg?.backend || backendManager.getDefaultBackend() || 'pi',
+              protocol: savedStateCfg?.protocol || '',
+              remotePeerId: savedStateCfg?.remotePeerId || '',
+              remoteBackend: savedStateCfg?.remoteBackend || '',
+              remoteProtocol: savedStateCfg?.remoteProtocol || '',
+              sessionConfig: savedStateCfg || null,
               workspaceDir,
               sessionDir: getSessionDir(room, nodeId),
               atlasMcpInjected,
@@ -519,6 +829,9 @@ export function createAdminRouteHandler(deps) {
               nodeId,
               backend: session.backend,
               protocol: session.protocol,
+              remotePeerId: session.remotePeerId || '',
+              remoteBackend: session.remoteBackend || '',
+              remoteProtocol: session.remoteProtocol || '',
               outputText: session.outputText,
               workspaceDir: session.workspaceDir,
               status: session.status,
@@ -674,6 +987,10 @@ export function createAdminRouteHandler(deps) {
               printTimeout: typeof body.printTimeout === 'string' ? body.printTimeout : '',
               workdir: typeof body.workdir === 'string' ? body.workdir : '',
               toolProfile: typeof body.toolProfile === 'string' ? body.toolProfile : 'full',
+              remotePeerId: typeof body.remotePeerId === 'string' ? body.remotePeerId : '',
+              remoteBackend: typeof body.remoteBackend === 'string' ? body.remoteBackend : '',
+              remoteProtocol: typeof body.remoteProtocol === 'string' ? body.remoteProtocol : '',
+              hopCount: reqHopCount,
               stopCondition,
               runtimeLlmOverride,
             });
@@ -722,6 +1039,9 @@ export function createAdminRouteHandler(deps) {
                 nodeId,
                 backend: session.backend,
                 protocol: session.protocol,
+                remotePeerId: session.remotePeerId || '',
+                remoteBackend: session.remoteBackend || '',
+                remoteProtocol: session.remoteProtocol || '',
                 status: session.status,
                 stopCondition: session.stopCondition,
                 atlasMcpInjected: hasWorkspaceMcpConfig(session.workspaceDir),

@@ -150,9 +150,21 @@ export const BACKEND_CATALOG = {
     ],
     installHint: '安装 AWS Kiro CLI (`kiro-cli`) 并完成登录',
   },
+  'remote-runner': {
+    id: 'remote-runner',
+    label: 'Remote pi-runner',
+    vendor: 'pi-runner',
+    defaultProtocol: 'remote-http',
+    protocols: [
+      { id: 'remote-http', label: 'remote-http（远端 pi-runner HTTP + SSE 联邦桥接）', interactiveUi: true, streaming: true },
+      { id: 'oneshot-http', label: 'oneshot-http（远端 /pi/admin/run 同步直出）', interactiveUi: false, streaming: false },
+    ],
+    installHint: '请配置 REMOTE_RUNNER_URL（例如 http://127.0.0.1:4001）与 REMOTE_RUNNER_ADMIN_KEY',
+  },
 };
 
 for (const entry of Object.values(BACKEND_CATALOG)) {
+  if (entry.id === 'remote-runner') continue;
   if (!entry.protocols.some((p) => p.id === 'terminal')) {
     entry.protocols.push({
       id: 'terminal',
@@ -288,6 +300,7 @@ export function getDefaultBackendSettings(config) {
       opencode: { enabled: true, binPath: config.opencodePath || 'opencode', protocol: config.opencodeProtocol || 'acp', model: config.opencodeModel || '', permissionMode: '', autoApprove: Boolean(config.opencodeAutoApprove) },
       cursor: { enabled: true, binPath: config.cursorPath || 'agent', protocol: config.cursorProtocol || 'acp', model: config.cursorModel || '', permissionMode: '', autoApprove: Boolean(config.cursorAutoApprove) },
       kiro: { enabled: true, binPath: config.kiroPath || 'kiro-cli', protocol: config.kiroProtocol || 'acp', model: config.kiroModel || '', permissionMode: '', autoApprove: Boolean(config.kiroAutoApprove) },
+      'remote-runner': { enabled: true, binPath: config.remoteRunnerUrl || '', protocol: config.remoteRunnerProtocol || 'remote-http', model: '', permissionMode: '', autoApprove: false, remoteBackend: config.remoteRunnerTargetBackend || '', remoteProtocol: config.remoteRunnerTargetProtocol || '' },
     },
   };
 }
@@ -328,6 +341,10 @@ export function createBackendManager(config, customProbers = {}) {
           if (typeof patch.agent === 'string') cur.agent = patch.agent.trim();
           if (typeof patch.permissionMode === 'string') cur.permissionMode = patch.permissionMode.trim();
           if (typeof patch.autoApprove === 'boolean') cur.autoApprove = patch.autoApprove;
+        if (typeof patch.remoteBackend === 'string') cur.remoteBackend = patch.remoteBackend.trim().toLowerCase();
+        if (typeof patch.remoteProtocol === 'string') cur.remoteProtocol = patch.remoteProtocol.trim().toLowerCase();
+          if (typeof patch.remoteBackend === 'string') cur.remoteBackend = patch.remoteBackend.trim().toLowerCase();
+          if (typeof patch.remoteProtocol === 'string') cur.remoteProtocol = patch.remoteProtocol.trim().toLowerCase();
         }
       }
     } catch {
@@ -360,6 +377,12 @@ export function createBackendManager(config, customProbers = {}) {
         } else if (id === 'agy' && typeof customProbers.probeAgyBinary === 'function') {
           const p = await customProbers.probeAgyBinary(cfg.binPath);
           probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
+        } else if (id === 'remote-runner') {
+          if (typeof customProbers.probeRemoteRunner === 'function') {
+            probe = await customProbers.probeRemoteRunner(cfg.binPath || config.remoteRunnerUrl || '');
+          } else {
+            probe = { installed: Boolean(cfg.binPath || config.remoteRunnerUrl), version: null, path: cfg.binPath || config.remoteRunnerUrl || '', detectedProtocols: ['remote-http', 'oneshot-http'], installHint: meta.installHint };
+          }
         } else if (typeof customProbers.probeCliBinary === 'function') {
           const p = await customProbers.probeCliBinary(id, cfg.binPath, meta.installHint);
           probe = { ...p, detectedProtocols: p.installed ? meta.protocols.map((x) => x.id) : [] };
@@ -389,6 +412,8 @@ export function createBackendManager(config, customProbers = {}) {
             agent: cfg.agent || '',
             permissionMode: cfg.permissionMode || '',
             autoApprove: Boolean(cfg.autoApprove),
+            remoteBackend: cfg.remoteBackend || '',
+            remoteProtocol: cfg.remoteProtocol || '',
           },
         ];
       })

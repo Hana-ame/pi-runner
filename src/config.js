@@ -194,7 +194,7 @@ export function loadConfig(env = process.env) {
       gemini: String(env.PI_LLM_GEMINI_API_KEY || '').trim(),
       openrouter: String(env.PI_LLM_OPENROUTER_API_KEY || '').trim(),
     },
-    defaultBackend: ['pi', 'claude', 'codex', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh', 'muse', 'opencode', 'cursor', 'kiro'].includes(
+    defaultBackend: ['pi', 'claude', 'codex', 'agy', 'codebuddy', 'qoder', 'zcode', 'dsh', 'muse', 'opencode', 'cursor', 'kiro', 'remote-runner'].includes(
       String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
     )
       ? String(env.PI_DEFAULT_BACKEND || 'pi').trim().toLowerCase()
@@ -268,6 +268,37 @@ export function loadConfig(env = process.env) {
     kiroProtocol: String(env.KIRO_PROTOCOL || 'acp').trim().toLowerCase(),
     kiroModel: String(env.KIRO_MODEL || '').trim(),
     kiroAutoApprove: parseBool(env.KIRO_AUTO_APPROVE),
+    // Federated Remote pi-runner backend
+    remoteRunnerUrl: String(env.REMOTE_RUNNER_URL || '').trim().replace(/\/+$/, ''),
+    remoteRunnerAdminKey: String(env.REMOTE_RUNNER_ADMIN_KEY || '').trim(),
+    remoteRunnerProtocol: String(env.REMOTE_RUNNER_PROTOCOL || 'remote-http').trim().toLowerCase(),
+    remoteRunnerTargetBackend: String(env.REMOTE_RUNNER_TARGET_BACKEND || '').trim().toLowerCase(),
+    remoteRunnerTargetProtocol: String(env.REMOTE_RUNNER_TARGET_PROTOCOL || '').trim().toLowerCase(),
+    remoteRunnerTimeoutMs: parsePositiveInt(env.REMOTE_RUNNER_TIMEOUT_MS, 30000, 1000, 600000),
+    remotePeers: (() => {
+      const raw = String(env.PI_REMOTE_PEERS_JSON || '').trim();
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const out = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (!v || typeof v !== 'object') continue;
+          const id = String(k).trim();
+          const url = String(v.url || '').trim().replace(/\/+$/, '');
+          if (!id || !url) continue;
+          out[id] = {
+            url,
+            adminKey: String(v.adminKey || '').trim(),
+            targetBackend: String(v.targetBackend || '').trim().toLowerCase(),
+            targetProtocol: String(v.targetProtocol || '').trim().toLowerCase(),
+          };
+        }
+        return out;
+      } catch {
+        return {};
+      }
+    })(),
     bwrapPath: String(env.PI_BWRAP_PATH || 'bwrap').trim(),
     sandboxMode,
     sandboxUnshareNet,

@@ -94,6 +94,7 @@
     <div class="brand">
       <span>Pi Harness · 单会话</span>
       <span class="pill" id="roomNodePill">__PI_ROOM_RAW__ / __PI_NODE_RAW__</span>
+      <span class="pill" id="backendPill">agent: -</span>
       <span class="pill" id="statusPill">idle</span>
       <span class="pill" id="mcpPill">MCP: 未注入</span>
     </div>
@@ -181,6 +182,45 @@
             <input id="autoApproveCheck" type="checkbox" checked style="width:auto;" />
             无人值守自动放行确认
           </label>
+        </div>
+
+        <div class="section">
+          <h3>当前 Session 独立 Agent 配置</h3>
+          <div class="row">
+            <select id="sessionBackendSelect" title="当前 Session 绑定的 Agent">
+              <option value="pi">pi</option>
+              <option value="agy">agy</option>
+              <option value="remote-runner">remote-runner</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="dsh">dsh</option>
+              <option value="opencode">opencode</option>
+              <option value="cursor">cursor</option>
+              <option value="kiro">kiro</option>
+              <option value="codebuddy">codebuddy</option>
+              <option value="qoder">qoder</option>
+              <option value="zcode">zcode</option>
+              <option value="muse">muse</option>
+            </select>
+            <input id="sessionProtocolInput" type="text" placeholder="协议 (留空默认)" />
+          </div>
+          <div class="row" id="sessionRemoteRow" style="display:none;">
+            <select id="sessionRemoteBackendSelect" title="远端 pi-runner 目标后端">
+              <option value="">远端默认后端</option>
+              <option value="pi">远端 → pi</option>
+              <option value="agy">远端 → agy</option>
+              <option value="claude">远端 → claude</option>
+              <option value="codex">远端 → codex</option>
+              <option value="dsh">远端 → dsh</option>
+              <option value="opencode">远端 → opencode</option>
+              <option value="cursor">远端 → cursor</option>
+              <option value="kiro">远端 → kiro</option>
+            </select>
+            <input id="sessionRemotePeerInput" type="text" placeholder="Peer ID (可选)" />
+          </div>
+          <div class="row">
+            <button id="saveSessionConfigBtn" class="primary" type="button">保存并切换 Agent</button>
+          </div>
         </div>
 
         <div class="section">
@@ -523,6 +563,15 @@
         setStatus(st.status || (st.active ? 'idle' : 'inactive'));
         setMcpBadge(st.atlasMcpInjected);
         if (typeof st.lastEventSeq === 'number' && st.lastEventSeq > lastSeq) lastSeq = st.lastEventSeq;
+        const b = st.backend || st.sessionConfig?.backend || 'pi';
+        const rb = st.remoteBackend || st.sessionConfig?.remoteBackend || '';
+        const pill = $('backendPill');
+        if (pill) pill.textContent = b === 'remote-runner' && rb ? ('agent: remote → ' + rb) : ('agent: ' + b);
+        if ($('sessionBackendSelect')) $('sessionBackendSelect').value = b;
+        if ($('sessionProtocolInput')) $('sessionProtocolInput').value = st.protocol || st.sessionConfig?.protocol || '';
+        if ($('sessionRemoteBackendSelect')) $('sessionRemoteBackendSelect').value = rb;
+        if ($('sessionRemotePeerInput')) $('sessionRemotePeerInput').value = st.remotePeerId || st.sessionConfig?.remotePeerId || '';
+        if ($('sessionRemoteRow')) $('sessionRemoteRow').style.display = b === 'remote-runner' ? '' : 'none';
       }
       const msgRes = await fetch(adminBase + '/messages', { headers: adminHeaders(false) }).then((r) => r.json()).catch(() => null);
       $('timeline').innerHTML = '';
@@ -576,6 +625,27 @@
       }
     }
 
+    $('sessionBackendSelect')?.addEventListener('change', (e) => {
+      if ($('sessionRemoteRow')) $('sessionRemoteRow').style.display = e.target.value === 'remote-runner' ? '' : 'none';
+    });
+    $('saveSessionConfigBtn')?.addEventListener('click', async () => {
+      if (!getAdminKey()) { alert('请先填入 PI_ADMIN_KEY'); return; }
+      const backend = $('sessionBackendSelect')?.value || 'pi';
+      const payload = {
+        backend,
+        protocol: ($('sessionProtocolInput')?.value || '').trim(),
+        remoteBackend: backend === 'remote-runner' ? ($('sessionRemoteBackendSelect')?.value || '') : '',
+        remotePeerId: backend === 'remote-runner' ? ($('sessionRemotePeerInput')?.value || '').trim() : '',
+        restart: true,
+      };
+      const r = await fetch(adminBase + '/config', { method: 'PUT', headers: adminHeaders(true), body: JSON.stringify(payload) }).then((x) => x.json()).catch(() => null);
+      if (!r || !r.ok) {
+        appendMessage('system', '保存 Agent 配置失败：' + (r?.error || '请求失败'), '');
+        return;
+      }
+      appendMessage('system', '已保存当前 Session 配置：' + backend + (payload.remoteBackend ? (' → ' + payload.remoteBackend) : ''), '');
+      void loadStateAndMessages();
+    });
     $('sendBtn').onclick = () => void sendComposer();
     $('promptInput').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendComposer(); } });
     $('connectBtn').onclick = async () => { await loadStateAndMessages(); void connectStream(); };

@@ -38,6 +38,20 @@ import { TerminalPassthroughProcess, getTerminalPtyBackend } from './terminalBri
 import { createFnEngine } from './routes/fn.js';
 import { createDshPluginBridge } from './dshPluginBridge.js';
 import { createRunRouteHandler } from './runRoutes.js';
+import {
+  listPersistedSessions,
+  loadSessionConfig,
+  saveSessionConfig,
+} from './sessionStore.js';
+import {
+  MAX_REMOTE_HOPS,
+  RemoteRunnerProcess,
+  parseHopCount,
+  probeRemoteRunner,
+  proxyRemoteWorkspaceRequest,
+  resolveRemotePeer,
+  runRemoteRunnerOnce,
+} from './remoteRunnerBridge.js';
 import { createAdminRouteHandler } from './adminRoutes.js';
 import { renderTerminalHtml } from './terminalUi.js';
 import { renderSingleSessionHtml } from './sessionUi.js';
@@ -380,6 +394,9 @@ const SCOPED_TRIGGER_FORBIDDEN_PARAMS = [
   'sandbox',
   'agyMode',
   'zcodeProtocol',
+  'remoteBackend',
+  'remoteProtocol',
+  'remotePeerId',
 ];
 
 function normalizeStopCondition(raw) {
@@ -433,6 +450,7 @@ export function createPiRunnerServer(config, deps = {}) {
     probePiBinary: deps.probePiBinary,
     probeAgyBinary: deps.probeAgyBinary,
     probeCliBinary: deps.probeCliBinary,
+    probeRemoteRunner: deps.probeRemoteRunner || ((url) => probeRemoteRunner(url, { fetcher })),
   });
   const SUPPORTED_BACKENDS = new Set(BACKEND_IDS);
   const activeSseKeepAlives = new Set();
@@ -473,6 +491,15 @@ export function createPiRunnerServer(config, deps = {}) {
     }
     const safeRoom = room.replace(/\//g, '__');
     return path.join(config.sessionsDir, safeRoom, nodeId);
+  }
+
+  function getSessionConfigRoot() {
+    return config.useHostSessions ? path.join(config.dataDir, 'session-configs') : config.sessionsDir;
+  }
+
+  function getSessionConfigDir(room, nodeId) {
+    const safeRoom = room.replace(/\//g, '__');
+    return path.join(getSessionConfigRoot(), safeRoom, nodeId);
   }
 
   function getAdminWorkspaceDir(room, nodeId) {
@@ -569,13 +596,47 @@ export function createPiRunnerServer(config, deps = {}) {
 
   function getOrCreateAdminSession(room, nodeId, opts = {}) {
     const key = getSessionKey(room, nodeId);
+    const configDir = getSessionConfigDir(room, nodeId);
+    const savedCfg = loadSessionConfig(configDir) || {};
     const requestedBackend = normalizeBackend(opts.backend, null);
     const requestedProtoRaw = typeof opts.protocol === 'string' && opts.protocol.trim() ? opts.protocol.trim().toLowerCase() : '';
+    const requestedPeerId = typeof opts.remotePeerId === 'string' ? opts.remotePeerId.trim() : '';
+    const requestedRemoteBackend = typeof opts.remoteBackend === 'string' ? opts.remoteBackend.trim().toLowerCase() : '';
+    const requestedRemoteProtocol = typeof opts.remoteProtocol === 'string' ? opts.remoteProtocol.trim().toLowerCase() : '';
+    const hopCount = Number(opts.hopCount || 0);
+
     let session = adminSessions.get(key);
     if (session && session.proc && !session.proc.closed) {
       const sameBackend = !requestedBackend || session.backend === requestedBackend;
       const sameProto = !requestedProtoRaw || session.protocol === requestedProtoRaw;
-      if (sameBackend && sameProto) {
+      const samePeer = session.protocol !== 'remote-http' || !requestedPeerId || session.remotePeerId === requestedPeerId;
+      if (sameBackend && sameProto && samePeer && !opts.forceRestart) {
+        if (session.protocol === 'remote-http') {
+          const nextRemoteBackend = requestedRemoteBackend || session.remoteBackend || '';
+          const nextRemoteProtocol = requestedRemoteProtocol || session.remoteProtocol || '';
+          const remoteTargetChanged =
+            (requestedRemoteBackend && requestedRemoteBackend !== session.remoteBackend) ||
+            (requestedRemoteProtocol && requestedRemoteProtocol !== session.remoteProtocol);
+          if (remoteTargetChanged) {
+            session.remoteBackend = nextRemoteBackend;
+            session.remoteProtocol = nextRemoteProtocol;
+            session.proc.updateTarget?.({
+              remoteBackend: nextRemoteBackend,
+              remoteProtocol: nextRemoteProtocol,
+            });
+            if (opts.persist !== false) {
+              saveSessionConfig(configDir, {
+                room,
+                nodeId,
+                backend: session.backend,
+                protocol: session.protocol,
+                remotePeerId: session.remotePeerId,
+                remoteBackend: session.remoteBackend,
+                remoteProtocol: session.remoteProtocol,
+              });
+            }
+          }
+        }
         return { ok: true, session };
       }
       clearSessionStopTimer(session);
@@ -583,15 +644,39 @@ export function createPiRunnerServer(config, deps = {}) {
       adminSessions.delete(key);
       session = null;
     }
-    const backend = requestedBackend || backendManager.getDefaultBackend() || 'pi';
+
+    const savedBackend = normalizeBackend(savedCfg.backend, null);
+    const backend = requestedBackend || savedBackend || backendManager.getDefaultBackend() || 'pi';
     const backendCfg = backendManager.getBackendConfig(backend);
     if (backendCfg && backendCfg.enabled === false) {
       return { ok: false, status: 403, error: `Backend '${backend}' is currently disabled in Agent Gateway settings` };
     }
+    const savedProto = savedCfg.protocol && isValidProtocol(backend, savedCfg.protocol) ? savedCfg.protocol : '';
     const protocol =
       requestedProtoRaw && isValidProtocol(backend, requestedProtoRaw)
         ? requestedProtoRaw
-        : backendCfg?.protocol || (backend === 'pi' ? 'pi-rpc' : 'stream-json');
+        : savedProto || backendCfg?.protocol || (backend === 'pi' ? 'pi-rpc' : backend === 'remote-runner' ? 'remote-http' : 'stream-json');
+
+    const effectivePeerId = requestedPeerId || savedCfg.remotePeerId || 'default';
+    const resolvedPeer = protocol === 'remote-http' ? resolveRemotePeer(config, effectivePeerId) : null;
+    const effectiveRemoteUrl = protocol === 'remote-http' ? (resolvedPeer?.url || backendCfg?.binPath || config.remoteRunnerUrl || '') : '';
+    const effectiveRemoteBackend =
+      protocol === 'remote-http'
+        ? (requestedRemoteBackend || savedCfg.remoteBackend || resolvedPeer?.targetBackend || backendCfg?.remoteBackend || config.remoteRunnerTargetBackend || '')
+        : '';
+    const effectiveRemoteProtocol =
+      protocol === 'remote-http'
+        ? (requestedRemoteProtocol || savedCfg.remoteProtocol || resolvedPeer?.targetProtocol || backendCfg?.remoteProtocol || config.remoteRunnerTargetProtocol || '')
+        : '';
+
+    if (protocol === 'remote-http') {
+      if (hopCount >= MAX_REMOTE_HOPS) {
+        return { ok: false, status: 508, error: `Loop detected: X-Pi-Runner-Hop (${hopCount}) reached limit (${MAX_REMOTE_HOPS})` };
+      }
+      if (!effectiveRemoteUrl) {
+        return { ok: false, status: 400, error: 'Remote pi-runner URL is not configured (set REMOTE_RUNNER_URL or PI_REMOTE_PEERS_JSON)' };
+      }
+    }
 
     if (adminSessions.size >= config.maxAdminSessions && !session) {
       let lruKey = null;
@@ -617,8 +702,9 @@ export function createPiRunnerServer(config, deps = {}) {
 
     const sessionDir = getSessionDir(room, nodeId);
     let workspaceDir = getAdminWorkspaceDir(room, nodeId);
-    if (opts.workdir) {
-      const checked = resolveAllowedWorkdir(opts.workdir, allowedWorkdirRoots);
+    const effectiveWorkdirOpt = opts.workdir || savedCfg.workdir || '';
+    if (effectiveWorkdirOpt) {
+      const checked = resolveAllowedWorkdir(effectiveWorkdirOpt, allowedWorkdirRoots);
       if (!checked.ok) {
         return { ok: false, status: checked.status, error: checked.error };
       }
@@ -632,7 +718,12 @@ export function createPiRunnerServer(config, deps = {}) {
       nodeId,
       backend,
       protocol,
+      remotePeerId: protocol === 'remote-http' ? effectivePeerId : '',
+      remoteUrl: effectiveRemoteUrl,
+      remoteBackend: effectiveRemoteBackend,
+      remoteProtocol: effectiveRemoteProtocol,
       sessionDir,
+      configDir,
       workspaceDir,
       status: 'idle',
       outputText: '',
@@ -723,7 +814,7 @@ export function createPiRunnerServer(config, deps = {}) {
         // with an empty assistant message and usage.totalTokens === 0. If a whole
         // turn produced no text/thinking/tool activity, synthesize an explicit
         // llm_error so the browser console actually shows the failure.
-        if (ev?.type === 'turn_end') {
+        if (ev?.type === 'turn_end' && state.protocol !== 'remote-http') {
           state.turnCount += 1;
           const usage = state.turnAssistantUsage || {};
           const swallowed =
@@ -803,11 +894,17 @@ export function createPiRunnerServer(config, deps = {}) {
 
     let proc;
     const effectiveBin = backendCfg?.binPath || config[`${backend}Path`] || backend;
-    const effectiveModel = opts.model || backendCfg?.model || '';
+    const effectiveModel = opts.model || savedCfg.model || backendCfg?.model || '';
+    const effectiveProvider = opts.provider || savedCfg.provider || backendCfg?.provider || '';
+    const effectiveEffort = opts.effort || savedCfg.effort || backendCfg?.effort || '';
+    const effectiveAgent = opts.agent || savedCfg.agent || backendCfg?.agent || '';
+    const effectivePermissionMode = opts.agyMode || opts.permissionMode || savedCfg.permissionMode || backendCfg?.permissionMode || '';
     const effectiveAutoApprove =
       opts.dangerouslySkipPermissions !== undefined
         ? Boolean(opts.dangerouslySkipPermissions)
-        : Boolean(opts.stopCondition?.autoApproveUi) || Boolean(backendCfg?.autoApprove);
+        : savedCfg.autoApprove !== undefined
+          ? Boolean(savedCfg.autoApprove)
+          : Boolean(opts.stopCondition?.autoApproveUi) || Boolean(backendCfg?.autoApprove);
 
     if (protocol === 'pi-rpc') {
       const spec = spawnSpecBuilder({
@@ -869,6 +966,29 @@ export function createPiRunnerServer(config, deps = {}) {
         onEvent: handleSessionEvent,
         onExit: handleSessionExit,
       });
+    } else if (protocol === 'remote-http') {
+      fs.mkdirSync(configDir, { recursive: true });
+      state.isolated = 'remote';
+      proc = new RemoteRunnerProcess({
+        remoteUrl: effectiveRemoteUrl,
+        remoteAdminKey: resolvedPeer?.adminKey || config.remoteRunnerAdminKey || '',
+        remotePeerId: effectivePeerId,
+        room,
+        nodeId,
+        remoteBackend: effectiveRemoteBackend,
+        remoteProtocol: effectiveRemoteProtocol,
+        provider: effectiveProvider,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        agent: effectiveAgent,
+        permissionMode: effectivePermissionMode,
+        autoApprove: effectiveAutoApprove,
+        hopCount,
+        timeoutMs: config.remoteRunnerTimeoutMs || 30_000,
+        fetcher,
+        onEvent: handleSessionEvent,
+        onExit: handleSessionExit,
+      });
     } else if (protocol === 'terminal') {
       fs.mkdirSync(workspaceDir, { recursive: true });
       fs.mkdirSync(sessionDir, { recursive: true });
@@ -907,6 +1027,24 @@ export function createPiRunnerServer(config, deps = {}) {
         isolated: 'direct',
         onEvent: handleSessionEvent,
         onExit: handleSessionExit,
+      });
+    }
+    if (opts.persist !== false) {
+      saveSessionConfig(configDir, {
+        room,
+        nodeId,
+        backend,
+        protocol,
+        provider: effectiveProvider,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        agent: effectiveAgent,
+        permissionMode: effectivePermissionMode,
+        autoApprove: effectiveAutoApprove,
+        workdir: effectiveWorkdirOpt,
+        remotePeerId: protocol === 'remote-http' ? effectivePeerId : '',
+        remoteBackend: effectiveRemoteBackend,
+        remoteProtocol: effectiveRemoteProtocol,
       });
     }
     proc.start();
@@ -1172,7 +1310,18 @@ export function createPiRunnerServer(config, deps = {}) {
     getClientIp,
     getOrCreateAdminSession,
     getSessionDir,
+    getSessionConfigDir,
+    getSessionConfigRoot,
     getSessionKey,
+    loadSessionConfig,
+    saveSessionConfig,
+    listPersistedSessions,
+    resolveRemotePeer,
+    runRemoteRunnerOnce,
+    proxyRemoteWorkspaceRequest,
+    parseHopCount,
+    MAX_REMOTE_HOPS,
+    fetcher,
     getTerminalPtyBackend,
     globalMuxEvents,
     globalMuxSubscribers,
