@@ -169,7 +169,11 @@ console.log('[0/N] 基线检查（未经变异的测试必须全绿）…');
 const baseline = runTests();
 if (baseline.status !== 0) {
   console.error('✗ 基线测试已经失败，无法进行变异校验。先修好测试。');
-  console.error((baseline.stdout || '').split('\n').slice(-20).join('\n'));
+  // 只打最后 20 行时，失败用例往往早于尾部那批通过用例，会被整段截掉，
+  // CI 上就只能看到「基线失败」而定位不到具体用例。这里优先抽取失败行。
+  const out = baseline.stdout || '';
+  const failLines = out.split('\n').filter((l) => /^not ok \d+/.test(l) || /^\s+(error|code|name|expected|actual|operator):/.test(l));
+  console.error(failLines.length > 0 ? failLines.join('\n') : out.split('\n').slice(-20).join('\n'));
   process.exit(1);
 }
 console.log('  基线绿 ✓\n');
