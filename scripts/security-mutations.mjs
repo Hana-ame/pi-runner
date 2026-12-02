@@ -41,17 +41,27 @@ const MUTANTS = [
     id: 'xff-real-ip-priority',
     security: 'XFF 伪造绕过 IP 锁定',
     description:
-      '让 getClientIp 重新盲信 X-Forwarded-For 最左段（修复前的漏洞行为）',
+      '让 getClientIp 重新盲信 X-Forwarded-For 最左段（修复前的漏洞行为）。' +
+      '正确实现是从右往左走 trustProxyHops 跳，取最右那一跳；盲信最左段意味着' +
+      '客户端只要每次换一个伪造的 XFF 前缀就能拿到新的限流桶，渐进锁定永不触发。',
     file: 'src/auth.js',
-    find: `  const realIp = headers['x-real-ip'];
-    if (typeof realIp === 'string' && realIp.trim()) {
-      return normalizeIpCandidate(realIp.trim());
-    }`,
-    replace: `  const _xff = headers['x-forwarded-for'];
-    if (typeof _xff === 'string' && _xff.trim()) {
-      return normalizeIpCandidate(_xff.split(',')[0].trim());
-    }`,
-    // 该防线由这条用例守护
+    // X-Real-IP 现在收在 PI_TRUST_X_REAL_IP 开关后面，旧的 find 片段（直读
+    // x-real-ip 的那段）已不复存在。改为直接攻击「从右往左走 hops」这一步。
+    find: `        const idx = Math.max(0, parts.length - trustProxyHops);
+        return normalizeIpCandidate(parts[idx]);`,
+    replace: `        return normalizeIpCandidate(parts[0]);`,
+    guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
+  },
+  {
+    id: 'xff-untrusted-peer-trusted',
+    security: '非代理来源伪造 XFF 绕过 IP 锁定',
+    description:
+      '把「转发头只在 trustProxyHops > 0 且直连对端是可信代理时才采信」这个前置' +
+      '门禁摘掉。摘掉后任意公网客户端直连 dens 一个伪造的 X-Forwarded-For 就能' +
+      '自选限流桶，防爆破与 IP 锁定同时失效 —— 这是比「走错跳数」更彻底的绕过。',
+    file: 'src/auth.js',
+    find: `  const canTrustProxyHeaders = trustProxyHops > 0 && isTrustedProxyPeer(socketIp, trustedProxies);`,
+    replace: `  const canTrustProxyHeaders = true;`,
     guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
   },
   {
