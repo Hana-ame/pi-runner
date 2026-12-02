@@ -236,9 +236,43 @@ function isAsyncRequested(req, urlObj) {
   return prefer.includes('respond-async');
 }
 
+/**
+ * 让函数目录里的 .js 一律按 CommonJS 解释。
+ *
+ * 函数源文件是 `module.exports = {...}` 的 CJS。Node 判定一个 .js 是 CJS 还是 ESM，
+ * 看的是「离它最近的 package.json」的 type 字段 —— 而那个 package.json 未必属于我们：
+ * 当 pi-runner 被解包到某个 `{"type":"module"}` 的仓库目录下运行（容器镜像解包到宿主机
+ * 执行就是这种情形，例如 /tmp/host-services/pi-runner），函数目录的祖先 package.json
+ * 就是 ESM 的，于是上传时的 testPool（fnWorkerHost 里用 require 载入）会按 ESM 求值，
+ * 函数体里的 `module` 直接 ReferenceError: module is not defined，
+ * 表现为 PUT /fn/<folder>/<name>.js 返回 400，而同样的镜像在容器里却是好的
+ * （容器内函数目录在 /data 下，祖先没有 package.json，默认就是 CJS）。
+ *
+ * 在函数根目录放一个 type=commonjs 的标记，解释方式就与部署位置无关了。
+ * 只改 type 字段，保留用户已有 package.json 的其它字段。
+ */
+export function ensureCommonJsScope(dir) {
+  const marker = path.join(dir, 'package.json');
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') parsed = null;
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (parsed.type === 'commonjs') return false;
+    parsed.type = 'commonjs';
+    fs.writeFileSync(marker, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
+    return true;
+  }
+  fs.writeFileSync(marker, '{\n  "type": "commonjs"\n}\n', 'utf8');
+  return true;
+}
+
 export function createFnEngine(config, deps = {}) {
   const baseDir = config.fnBaseDir || path.join(config.dataDir || os.tmpdir(), 'functions');
   fs.mkdirSync(baseDir, { recursive: true });
+  ensureCommonJsScope(baseDir);
 
   // Clean up leftover .tmp-* files on startup
   void cleanupTmpFiles(baseDir);
