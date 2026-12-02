@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 /**
  * @file src/server.js
  * @description HTTP + SSE bridge server for pi-runner (v0.4.0) with strict Guest/Admin separation,
@@ -86,345 +87,28 @@ const MAX_PENDING_UI = 100;
 const MAX_SSE_BUFFER_BYTES = 512 * 1024; // 512 KB backpressure cap
 const STOP_REGEX_TAIL_CHARS = 8192;
 
-function appendBounded(current, delta, maxChars = MAX_TEXT_CHARS) {
-  const next = current + delta;
-  if (next.length <= maxChars) return next;
-  return next.slice(next.length - maxChars);
-}
-
-function corsHeaders(corsOrigin) {
-  const h = {
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pi-Admin-Key, Last-Event-ID, X-Elyfn-Async, Prefer',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  };
-  if (corsOrigin) {
-    h['Access-Control-Allow-Origin'] = corsOrigin;
-  }
-  return h;
-}
-
-function buildUiCsp(frameAncestors, { monacoBaseUrl = '' } = {}) {
-  let monacoOrigin = '';
-  if (monacoBaseUrl) {
-    try {
-      monacoOrigin = new URL(monacoBaseUrl).origin;
-    } catch {
-      monacoOrigin = '';
-    }
-  }
-  const extraOrigin = monacoOrigin ? ` ${monacoOrigin}` : '';
-  const workerDirective = monacoOrigin ? ` worker-src 'self' blob:${extraOrigin};` : '';
-  return [
-    "default-src 'self'",
-    `script-src 'self' 'unsafe-inline'${extraOrigin}`,
-    `style-src 'self' 'unsafe-inline'${extraOrigin}`,
-    "img-src 'self' data:",
-    `font-src 'self' data:${extraOrigin}`,
-    "connect-src 'self'",
-    ...(workerDirective ? [workerDirective.trim().replace(/;$/, '')] : []),
-    "object-src 'none'",
-    "base-uri 'none'",
-    `frame-ancestors ${frameAncestors || "'self'"}`,
-  ].join('; ');
-}
-
-function parseHostHeaderHostname(rawHost) {
-  if (rawHost === undefined || rawHost === null) return '';
-  const s = String(rawHost).trim();
-  if (!s) return '';
-  if (/[\s\r\n/\\@]/.test(s)) return null;
-  if (s.startsWith('[')) {
-    const m = s.match(/^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/);
-    if (!m) return null;
-    if (m[2] !== undefined) {
-      const port = Number(m[2]);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    }
-    return m[1].toLowerCase();
-  }
-  const colonCount = (s.match(/:/g) || []).length;
-  if (colonCount > 1) {
-    // Bare IPv6 without brackets
-    if (!/^[0-9a-fA-F:.]+$/.test(s)) return null;
-    return s.toLowerCase();
-  }
-  const [hostPart, portPart] = s.split(':');
-  if (!hostPart) return null;
-  if (portPart !== undefined) {
-    if (!/^\d{1,5}$/.test(portPart)) return null;
-    const port = Number(portPart);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  }
-  if (!/^[a-zA-Z0-9.-]+$/.test(hostPart)) return null;
-  return hostPart.toLowerCase();
-}
-
-function sendJson(res, status, payload, corsOrigin = '') {
-  if (res.headersSent || res.writableEnded || res.destroyed) return;
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    ...corsHeaders(corsOrigin),
-  });
-  res.end(body);
-}
-
-function readJsonBody(req, maxBytes) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (chunks.length === 0) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(Object.assign(new Error('Invalid JSON request body'), { status: 400 }));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
-function writeSseEvent(res, eventName, data, seqId = null) {
-  if (res.writableEnded || res.destroyed) return false;
-  if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BUFFER_BYTES) {
-    try { res.end(); } catch {}
-    return false;
-  }
-  const idPrefix = seqId !== null && seqId !== undefined ? `id: ${seqId}\n` : '';
-  try {
-    res.write(`${idPrefix}event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
-    return true;
-  } catch {
-    try { res.destroy(); } catch {}
-    return false;
-  }
-}
-
-export function extractTextDelta(ev) {
-  if (!ev || typeof ev !== 'object') return '';
-  if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
-    return typeof ev.assistantMessageEvent.delta === 'string' ? ev.assistantMessageEvent.delta : '';
-  }
-  if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-    return ev.delta;
-  }
-  return '';
-}
-
-export function extractThinkingDelta(ev) {
-  if (!ev || typeof ev !== 'object') return '';
-  if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'thinking_delta') {
-    return typeof ev.assistantMessageEvent.delta === 'string' ? ev.assistantMessageEvent.delta : '';
-  }
-  if (ev.type === 'thinking_delta' && typeof ev.delta === 'string') {
-    return ev.delta;
-  }
-  return '';
-}
-
-const MAX_STOP_REGEX_LENGTH = 100;
-
-/**
- * Static ReDoS detector for user-supplied stopRegex patterns.
- * Rejects backreferences, stacked quantifiers, nested quantifiers inside quantified groups
- * (e.g. `(a+)+`, `([a-z]+)*`, `(a|aa)+`), and overly long patterns.
- */
-export function isUnsafeStopRegexPattern(pattern) {
-  if (typeof pattern !== 'string' || !pattern || pattern.length > MAX_STOP_REGEX_LENGTH) {
-    return true;
-  }
-  // Reject numeric backreferences (classic exponential backtracking vector)
-  if (/\\[1-9]/.test(pattern)) return true;
-
-  // Walk the pattern tracking character classes and group nesting depth
-  const stack = []; // { hasQuantifier: boolean, hasAlternation: boolean }
-  let inCharClass = false;
-  let i = 0;
-
-  function isQuantifierAt(idx) {
-    const ch = pattern[idx];
-    if (ch === '+' || ch === '*') return true;
-    if (ch === '{') {
-      const rest = pattern.slice(idx);
-      return /^\{\d+(?:,\d*)?\}/.test(rest);
-    }
-    return false;
-  }
-
-  function quantifierLengthAt(idx) {
-    const ch = pattern[idx];
-    if (ch === '+' || ch === '*' || ch === '?') return 1;
-    if (ch === '{') {
-      const m = pattern.slice(idx).match(/^\{\d+(?:,\d*)?\}/);
-      return m ? m[0].length : 0;
-    }
-    return 0;
-  }
-
-  let prevWasQuantifier = false;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === '\\') {
-      i += 2;
-      prevWasQuantifier = false;
-      continue;
-    }
-    if (inCharClass) {
-      if (ch === ']') inCharClass = false;
-      i += 1;
-      prevWasQuantifier = false;
-      continue;
-    }
-    if (ch === '[') {
-      inCharClass = true;
-      i += 1;
-      prevWasQuantifier = false;
-      continue;
-    }
-    if (ch === '(') {
-      stack.push({ hasQuantifier: false, hasAlternation: false });
-      i += 1;
-      prevWasQuantifier = false;
-      continue;
-    }
-    if (ch === '|') {
-      if (stack.length > 0) {
-        stack[stack.length - 1].hasAlternation = true;
-      }
-      i += 1;
-      prevWasQuantifier = false;
-      continue;
-    }
-    if (ch === ')') {
-      const grp = stack.pop();
-      const nextIdx = i + 1;
-      if (grp && isQuantifierAt(nextIdx)) {
-        // Quantified group containing an inner quantifier or alternation -> reject ReDoS risk
-        if (grp.hasQuantifier || grp.hasAlternation) {
-          return true;
-        }
-        // Mark parent group as containing a quantifier
-        if (stack.length > 0) {
-          stack[stack.length - 1].hasQuantifier = true;
-        }
-      } else if (grp && grp.hasQuantifier && stack.length > 0) {
-        stack[stack.length - 1].hasQuantifier = true;
-      }
-      i += 1;
-      prevWasQuantifier = false;
-      continue;
-    }
-    const qLen = quantifierLengthAt(i);
-    if (qLen > 0) {
-      // Allow lazy modifier `?` immediately after a quantifier, reject stacked quantifiers
-      if (ch === '?' && prevWasQuantifier) {
-        i += 1;
-        prevWasQuantifier = false;
-        continue;
-      }
-      if (prevWasQuantifier) {
-        return true;
-      }
-      if (ch !== '?' && stack.length > 0) {
-        stack[stack.length - 1].hasQuantifier = true;
-      }
-      i += qLen;
-      prevWasQuantifier = true;
-      continue;
-    }
-    i += 1;
-    prevWasQuantifier = false;
-  }
-
-  return false;
-}
-
-export function compileStopRegex(pattern) {
-  if (!pattern || typeof pattern !== 'string') return null;
-  const trimmed = pattern.trim();
-  if (!trimmed || isUnsafeStopRegexPattern(trimmed)) return null;
-  try {
-    return new RegExp(trimmed);
-  } catch {
-    return null;
-  }
-}
-
-function resolveAllowedWorkdir(rawWorkdir, allowedRoots = []) {
-  const resolved = path.resolve(String(rawWorkdir));
-  const roots = Array.isArray(allowedRoots) && allowedRoots.length > 0 ? allowedRoots : [];
-  for (const root of roots) {
-    const canonicalRoot = path.resolve(root);
-    const rel = path.relative(canonicalRoot, resolved);
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-      const safe = resolveSafeWorkspacePath(canonicalRoot, rel);
-      if (safe) return { ok: true, dir: safe };
-    }
-  }
-  return {
-    ok: false,
-    status: 403,
-    error: 'Forbidden: workdir is outside PI_ALLOWED_WORKDIR_ROOTS',
-  };
-}
-
-const SCOPED_TRIGGER_FORBIDDEN_PARAMS = [
-  'workdir',
-  'backend',
-  'protocol',
-  'dangerouslySkipPermissions',
-  'toolProfile',
-  'stopCondition',
-  'runtimeLlmOverride',
-  'llmApiKey',
-  'llmApiKeyEnv',
-  'permissionMode',
-  'sandbox',
-  'agyMode',
-  'zcodeProtocol',
-  'remoteBackend',
-  'remoteProtocol',
-  'remotePeerId',
-];
-
-function normalizeStopCondition(raw) {
-  if (!raw || typeof raw !== 'object') {
-    return { maxTurns: 0, stopRegex: '', maxDurationMs: 0, autoApproveUi: true };
-  }
-  const maxTurns =
-    Number.isFinite(Number(raw.maxTurns)) && Number(raw.maxTurns) > 0
-      ? Math.min(200, Math.floor(Number(raw.maxTurns)))
-      : 0;
-  const maxDurationMs =
-    Number.isFinite(Number(raw.maxDurationMs)) && Number(raw.maxDurationMs) > 0
-      ? Math.min(3_600_000, Math.floor(Number(raw.maxDurationMs)))
-      : 0;
-  const rawRegex = typeof raw.stopRegex === 'string' ? raw.stopRegex.trim() : '';
-  const stopRegex = rawRegex && !isUnsafeStopRegexPattern(rawRegex) ? rawRegex.slice(0, MAX_STOP_REGEX_LENGTH) : '';
-  const autoApproveUi = raw.autoApproveUi !== false;
-  return { maxTurns, stopRegex, maxDurationMs, autoApproveUi };
-}
-
-function parseAfterSeq(req, urlObj) {
-  const hdr = req.headers['last-event-id'];
-  const q = urlObj.searchParams.get('afterSeq');
-  const raw = q !== null ? q : typeof hdr === 'string' ? hdr : '';
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
-}
-
+import {
+  appendBounded,
+  corsHeaders,
+  buildUiCsp,
+  parseHostHeaderHostname,
+  sendJson,
+  readJsonBody,
+  writeSseEvent,
+  parseAfterSeq,
+} from './httpUtils.js';
+import {
+  extractTextDelta,
+  extractThinkingDelta,
+  isUnsafeStopRegexPattern,
+  compileStopRegex,
+  normalizeStopCondition,
+} from './stopCondition.js';
+import {
+  resolveAllowedWorkdir,
+  SCOPED_TRIGGER_FORBIDDEN_PARAMS,
+} from './workdirGuard.js';
+export { extractTextDelta, extractThinkingDelta, isUnsafeStopRegexPattern, compileStopRegex };
 export function createPiRunnerServer(config, deps = {}) {
   if (config?.noAuth === true) {
     console.warn('WARN: [pi-runner] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)');
@@ -1410,6 +1094,32 @@ export function createPiRunnerServer(config, deps = {}) {
         },
         config.corsOrigin
       );
+    }
+
+    // ── Static Assets for Split Overview Console (`/pi/overview/assets/*`) ──
+    const OVERVIEW_ASSET_MIME = {
+      'overview.css': 'text/css; charset=utf-8',
+      'overview-demo.js': 'application/javascript; charset=utf-8',
+      'overview-render.js': 'application/javascript; charset=utf-8',
+      'overview-app.js': 'application/javascript; charset=utf-8',
+    };
+    if (method === 'GET' && pathname.startsWith('/pi/overview/assets/')) {
+      const assetName = pathname.slice('/pi/overview/assets/'.length);
+      const mime = Object.prototype.hasOwnProperty.call(OVERVIEW_ASSET_MIME, assetName)
+        ? OVERVIEW_ASSET_MIME[assetName]
+        : null;
+      if (!mime) {
+        return sendJson(res, 404, { ok: false, error: 'Unknown overview asset' }, config.corsOrigin);
+      }
+      const assetPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../public', assetName);
+      const body = fs.readFileSync(assetPath);
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Cache-Control': 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(body);
+      return;
     }
 
     // ── Session Overview & Multi-Lane Timeline Console (`/pi/overview`) ──
