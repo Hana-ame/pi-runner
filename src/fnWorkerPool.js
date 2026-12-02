@@ -11,11 +11,13 @@
  * - Broadcasts cache invalidation to all warm workers on hot-reload/delete.
  */
 
-import { fork } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SENSITIVE_ENV_DENY } from './sandbox.js';
+import { PI_OWN_SECRET_KEYS, PI_LLM_ENV_MAPPING, isForeignContainerEnvKey } from './sandbox.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,26 +36,16 @@ const SAFE_BASE_ENV_UPPER = new Set([
   'LANG',
   'LC_ALL',
   'LC_CTYPE',
-  'AGY_PATH',
   'PI_BIN_PATH',
-  'GH_CLI_PATH',
 ]);
 
-// Blacklist strictly supersedes any allowlist in buildFnWorkerEnv (PI-P0-2).
-// PI_FN_TRIGGER_KEY is intentionally exempted so workers can call back scoped session triggers.
-const FN_WORKER_DENY_UPPER = new Set([
-  ...Array.from(SENSITIVE_ENV_DENY).map((k) => String(k).toUpperCase()),
-  'PI_FN_ADMIN_KEY',
-  'PI_FN_EXEC_KEY',
-  'PI_ATLAS_AGENT_API_KEY',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'OPENROUTER_API_KEY',
+// Per-container secret isolation for /fn workers:
+// Block all pi-runner own secrets (except scoped PI_FN_TRIGGER_KEY) and drop any foreign container prefix.
+const FN_WORKER_OWN_SECRET_DENY = new Set([
+  ...Array.from(PI_OWN_SECRET_KEYS).map((k) => String(k).toUpperCase()),
+  ...PI_LLM_ENV_MAPPING.map(([, cliKey]) => String(cliKey).toUpperCase()),
 ]);
-FN_WORKER_DENY_UPPER.delete('PI_FN_TRIGGER_KEY');
+FN_WORKER_OWN_SECRET_DENY.delete('PI_FN_TRIGGER_KEY');
 
 export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platform = process.platform) {
   const allowArr = Array.isArray(allowList) ? allowList : [];
@@ -64,7 +56,7 @@ export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platfo
     if (value === undefined) continue;
     const upperKey = key.toUpperCase();
     // Deny list always takes priority over any allowlist
-    if (FN_WORKER_DENY_UPPER.has(upperKey) || upperKey.startsWith('PI_LLM_')) {
+    if (FN_WORKER_OWN_SECRET_DENY.has(upperKey) || upperKey.startsWith('PI_LLM_') || isForeignContainerEnvKey(upperKey)) {
       continue;
     }
     const isSafeBase = SAFE_BASE_ENV_UPPER.has(upperKey);
@@ -86,7 +78,89 @@ export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platfo
   return cleanEnv;
 }
 
-class SingleWorkerPool {
+
+export const VALID_FN_EXEC_MODES = Object.freeze(['fork', 'bwrap']);
+
+export function isBwrapAvailableOnHost(bwrapPath = 'bwrap', platform = process.platform) {
+  if (platform !== 'linux') return false;
+  try {
+    const res = spawnSync(bwrapPath || 'bwrap', ['--version'], { stdio: 'ignore', timeout: 2000 });
+    return !res.error && res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves PI_FN_EXEC_MODE with strict fail-closed & cross-platform validation.
+ * Default is 'fork' when unset or empty (works on Windows, macOS, and Linux).
+ * Switching to 'bwrap' requires Linux (and an available bwrap binary unless overridden in tests).
+ */
+export function resolveFnExecMode(
+  raw,
+  { platform = process.platform, bwrapAvailable = null } = {}
+) {
+  const normalized = String(raw ?? '').trim().toLowerCase();
+  if (!normalized) return 'fork';
+  if (!VALID_FN_EXEC_MODES.includes(normalized)) {
+    throw new Error(`Invalid PI_FN_EXEC_MODE="${raw}": expected "fork" or "bwrap"`);
+  }
+  if (normalized === 'bwrap') {
+    if (platform !== 'linux') {
+      throw new Error(
+        `PI_FN_EXEC_MODE="bwrap" is only supported on Linux (current platform: ${platform}); use "fork" on Windows/macOS`
+      );
+    }
+    if (bwrapAvailable === false) {
+      throw new Error(
+        'PI_FN_EXEC_MODE="bwrap" requested, but bwrap binary is not available on this host; install bubblewrap or use "fork"'
+      );
+    }
+  }
+  return normalized;
+}
+
+// PI-P0-2: Configurable OS-level bwrap sandbox command builder for /fn workers on Linux.
+// Isolates PID/IPC/UTS namespaces with read-only system dirs and private /tmp tmpfs.
+// Network remains shared by default (unshareNet=false) so functions can reach external APIs.
+export function buildFnWorkerSandboxSpec(
+  fnBaseDir,
+  { bwrapPath = 'bwrap', unshareNet = false, maxMemMb = 64 } = {}
+) {
+  const resolvedBaseDir = path.resolve(fnBaseDir || os.tmpdir());
+  const nodeBinDir = path.dirname(process.execPath);
+  const extraBinds = [];
+  if (fs.existsSync('/lib64')) {
+    extraBinds.push('--ro-bind', '/lib64', '/lib64');
+  }
+  if (!nodeBinDir.startsWith('/usr/') && nodeBinDir !== '/usr' && !nodeBinDir.startsWith('/bin/') && nodeBinDir !== '/bin') {
+    extraBinds.push('--ro-bind', nodeBinDir, nodeBinDir);
+  }
+  const args = [
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    ...(unshareNet ? ['--unshare-net'] : []),
+    '--die-with-parent',
+    '--proc', '/proc',
+    '--dev', '/dev',
+    '--tmpfs', '/tmp',
+    '--ro-bind', '/usr', '/usr',
+    '--ro-bind', '/bin', '/bin',
+    '--ro-bind', '/lib', '/lib',
+    ...extraBinds,
+    '--ro-bind', '/etc', '/etc',
+    '--ro-bind', WORKER_HOST_PATH, WORKER_HOST_PATH,
+    '--bind', resolvedBaseDir, resolvedBaseDir,
+    '--',
+    process.execPath,
+    `--max-old-space-size=${Math.max(16, Number(maxMemMb) || 64)}`,
+    WORKER_HOST_PATH,
+  ];
+  return { cmd: bwrapPath, args };
+}
+
+export class SingleWorkerPool {
   constructor({
     name,
     minWorkers = 0,
@@ -96,6 +170,13 @@ class SingleWorkerPool {
     defaultTimeoutMs = 5000,
     queueTimeoutMs = 15000,
     envAllow = [],
+    execMode = 'fork',
+    fnBaseDir = os.tmpdir(),
+    bwrapPath = 'bwrap',
+    unshareNet = false,
+    spawnImpl = null,
+    platform = process.platform,
+    bwrapAvailable = null,
   }) {
     this.name = name;
     this.minWorkers = Math.max(0, Math.min(maxWorkers, minWorkers));
@@ -105,6 +186,16 @@ class SingleWorkerPool {
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.queueTimeoutMs = Math.max(500, queueTimeoutMs);
     this.envAllow = envAllow;
+    this.platform = platform;
+    this.bwrapPath = bwrapPath || 'bwrap';
+    this.bwrapAvailableOverride = bwrapAvailable;
+    this.execMode = resolveFnExecMode(execMode, {
+      platform: this.platform,
+      bwrapAvailable: this.bwrapAvailableOverride,
+    });
+    this.fnBaseDir = fnBaseDir;
+    this.unshareNet = Boolean(unshareNet);
+    this.spawnImpl = typeof spawnImpl === 'function' ? spawnImpl : null;
 
     /** @type {Set<object>} */
     this.workers = new Set();
@@ -124,11 +215,26 @@ class SingleWorkerPool {
   _spawnWorker() {
     if (this.closing) return null;
     this.totalSpawns += 1;
-    const child = fork(WORKER_HOST_PATH, [], {
-      env: buildFnWorkerEnv(process.env, this.envAllow),
-      execArgv: [`--max-old-space-size=${this.maxMemMb}`],
-      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-    });
+    const workerEnv = buildFnWorkerEnv(process.env, this.envAllow);
+    let child;
+    if (this.execMode === 'bwrap') {
+      const spec = buildFnWorkerSandboxSpec(this.fnBaseDir, {
+        bwrapPath: this.bwrapPath,
+        unshareNet: this.unshareNet,
+        maxMemMb: this.maxMemMb,
+      });
+      const spawner = this.spawnImpl || spawn;
+      child = spawner(spec.cmd, spec.args, {
+        env: workerEnv,
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      });
+    } else {
+      child = fork(WORKER_HOST_PATH, [], {
+        env: workerEnv,
+        execArgv: [`--max-old-space-size=${this.maxMemMb}`],
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      });
+    }
 
     // Always drain stderr so verbose user functions cannot fill the 64KB pipe and deadlock the child
     child.stderr?.resume();
@@ -373,6 +479,31 @@ class SingleWorkerPool {
     });
   }
 
+  setExecMode(nextMode) {
+    const bwrapAvail =
+      this.bwrapAvailableOverride !== null
+        ? this.bwrapAvailableOverride
+        : this.spawnImpl
+          ? this.platform === 'linux'
+          : isBwrapAvailableOnHost(this.bwrapPath, this.platform);
+    const resolved = resolveFnExecMode(nextMode, {
+      platform: this.platform,
+      bwrapAvailable: bwrapAvail,
+    });
+    if (resolved === this.execMode) return this.execMode;
+    this.execMode = resolved;
+    // Recycle idle workers so subsequent tasks immediately spawn under the new mode
+    while (this.idle.length > 0) {
+      const slot = this.idle.shift();
+      if (slot && slot.alive) {
+        slot.alive = false;
+        this.workers.delete(slot);
+        try { slot.child.kill('SIGTERM'); } catch { /* ignore */ }
+      }
+    }
+    return this.execMode;
+  }
+
   invalidate(filePath) {
     for (const slot of this.workers) {
       if (slot.alive && slot.child && slot.child.connected) {
@@ -396,6 +527,7 @@ class SingleWorkerPool {
     }
     return {
       pool: this.name,
+      execMode: this.execMode,
       maxWorkers: this.maxWorkers,
       liveWorkers: this.workers.size,
       idleWorkers: this.idle.length,
@@ -447,6 +579,29 @@ class SingleWorkerPool {
 export class FnWorkerPoolManager {
   constructor(config) {
     const queueTimeoutMs = config.fnQueueTimeoutMs ?? 15000;
+    this.platform = config.platform || process.platform;
+    this.bwrapPath = config.bwrapPath || 'bwrap';
+    this.bwrapAvailableOverride =
+      typeof config.bwrapAvailable === 'boolean' ? config.bwrapAvailable : null;
+    const initBwrapAvail =
+      this.bwrapAvailableOverride !== null
+        ? this.bwrapAvailableOverride
+        : config.spawnImpl
+          ? this.platform === 'linux'
+          : null;
+    const sharedExecOpts = {
+      execMode: resolveFnExecMode(config.fnExecMode ?? process.env.PI_FN_EXEC_MODE, {
+        platform: this.platform,
+        bwrapAvailable: initBwrapAvail,
+      }),
+      fnBaseDir: config.fnBaseDir || os.tmpdir(),
+      bwrapPath: this.bwrapPath,
+      unshareNet: Boolean(config.sandboxUnshareNet),
+      spawnImpl: config.spawnImpl || null,
+      platform: this.platform,
+      bwrapAvailable: initBwrapAvail,
+    };
+    this.execMode = sharedExecOpts.execMode;
     this.executePool = new SingleWorkerPool({
       name: 'execute',
       minWorkers: config.fnMinWorkers ?? 1,
@@ -456,6 +611,7 @@ export class FnWorkerPoolManager {
       defaultTimeoutMs: config.fnTimeoutMs ?? 5000,
       queueTimeoutMs,
       envAllow: config.fnWorkerEnvAllow ?? [],
+      ...sharedExecOpts,
     });
 
     this.asyncExecutePool = new SingleWorkerPool({
@@ -467,6 +623,7 @@ export class FnWorkerPoolManager {
       defaultTimeoutMs: config.fnAsyncTimeoutMs ?? 300000,
       queueTimeoutMs,
       envAllow: config.fnWorkerEnvAllow ?? [],
+      ...sharedExecOpts,
     });
 
     this.testPool = new SingleWorkerPool({
@@ -478,6 +635,7 @@ export class FnWorkerPoolManager {
       defaultTimeoutMs: config.fnTimeoutMs ?? 5000,
       queueTimeoutMs,
       envAllow: config.fnWorkerEnvAllow ?? [],
+      ...sharedExecOpts,
     });
   }
 
@@ -501,8 +659,30 @@ export class FnWorkerPoolManager {
     this.testPool.invalidate(filePath);
   }
 
+  setExecMode(nextMode) {
+    const mode = this.executePool.setExecMode(nextMode);
+    this.asyncExecutePool.setExecMode(mode);
+    this.testPool.setExecMode(mode);
+    this.execMode = mode;
+    return this.getExecModeInfo();
+  }
+
+  getExecModeInfo() {
+    const bwrapSupported =
+      this.bwrapAvailableOverride !== null
+        ? this.platform === 'linux' && this.bwrapAvailableOverride
+        : isBwrapAvailableOnHost(this.bwrapPath, this.platform);
+    return {
+      execMode: this.execMode,
+      platform: this.platform,
+      bwrapSupported,
+      availableModes: bwrapSupported ? ['fork', 'bwrap'] : ['fork'],
+    };
+  }
+
   stats() {
     return {
+      ...this.getExecModeInfo(),
       execute: this.executePool.stats(),
       asyncExecute: this.asyncExecutePool.stats(),
       test: this.testPool.stats(),

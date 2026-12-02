@@ -1,4 +1,4 @@
-# pi-runner — 12 大 Coding Agent CLI 统一网关与轻量 Harness（v1.4.0）
+# pi-runner — 12 大 Coding Agent CLI 统一网关与轻量 Harness（v1.4.1）
 
 **pi-runner** 是一个零外部依赖的纯 Node.js（ESM，`>=18.17.0`）桥接服务，将 **12 个主流终端 Coding Agent CLI** 统一到同一套 HTTP + SSE 会话网关，提供严格的访客/管理员双权限边界与 **5 个零构建独立 Web 前端**（含多泳道时间线总览 `/pi/overview`、Monaco 代码编辑器 `/pi/editor` 与 Web 终端 `/pi/terminal`），可独立运行或与 [**atlas-workshop**](https://github.com/Hana-ame/atlas-workshop) 协同构成完整的 Agent Harness。
 
@@ -60,6 +60,20 @@ npm test               # 运行纯 Node 单元测试与端到端集成测试
 npm run test:mutation  # 运行安全与配置不变量变异校验
 npm start              # 默认监听 http://127.0.0.1:4000
 ```
+
+## `/fn/*` 函数执行隔离模式（`PI_FN_EXEC_MODE`）
+
+内置函数引擎支持两种 worker 隔离方式，启动时按 `PI_FN_EXEC_MODE` 选择，非法值直接 fail-closed：
+
+| 值 | 隔离边界 | 适用 |
+| --- | --- | --- |
+| `fork`（默认） | 独立 Node 子进程，隔离 `process.env` 与工作目录 | 全平台 |
+| `bwrap` | bubblewrap 的 Linux 挂载 / PID / 网络命名空间沙箱 | 仅 Linux，且宿主机需装 `bwrap` |
+
+- `bwrap` 在 Windows / macOS 上会被拒绝启动（`PI_FN_EXEC_MODE="bwrap" is only supported on Linux`），请保持 `fork`。
+- `PI_FN_EXEC_MODE="bwrap"` 但宿主机找不到 `bwrap` 时同样拒绝启动，不会静默降级。
+- 运行期可通过管理员接口切换：`GET /fn/manage/exec-mode` 查询，`PUT /fn/manage/exec-mode` 带 `{"mode":"bwrap"}` 切换（`PI_FN_ADMIN_KEY`）。
+- `/fn/*` worker 的 env 隔离按前缀执行：只保留 `PI_*` 白名单，`NGINX_` / `ATLAS_` / `S3_` / `GITGW_` / `SANDBOX_` 一律丢弃。
 
 ## Atlas Workshop 生态
 

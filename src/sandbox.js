@@ -10,7 +10,7 @@
  *   - When `bwrap` is unavailable (`sandboxMode=auto` degraded to `direct`, or `direct`), guest `toolProfile`
  *     is ALWAYS forced to `'none'` (never falls back to `readonly` `read,grep,find,ls` on the host filesystem).
  *   - Always runs in an ephemeral isolated workspace with `--no-session`.
- *   - Strips Atlas/Workshop admin secrets & GitHub tokens from child env.
+ *   - Strips pi-runner's own PI_* secrets and rejects any foreign container prefix (NGINX_/ATLAS_/S3_/GITGW_/SANDBOX_).
  */
 
 import fs from 'node:fs';
@@ -19,34 +19,28 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { IS_WINDOWS, resolveCrossPlatformSpawn } from './platform.js';
 
-export const SENSITIVE_ENV_DENY = new Set([
+// Strictly per-container isolation: pi-runner ONLY owns PI_* secrets.
+// Foreign container prefixes are dropped by rule (never maintain a mixed legacy/cross-container denylist).
+export const PI_OWN_SECRET_KEYS = new Set([
   'PI_ADMIN_KEY',
   'PI_ATLAS_AGENT_API_KEY',
-  'AGENT_API_KEY',
-  'ATLAS_AGENT_API_KEY',
-  'BLUEPRINT_SAVE_KEY',
-  'ELYFN_ADMIN_KEY',
-  'ELYFN_EXEC_KEY',
   'PI_FN_ADMIN_KEY',
   'PI_FN_EXEC_KEY',
   'PI_FN_TRIGGER_KEY',
-  'PI_FN_PI_ADMIN_KEY',
-  'PI_LLM_OPENAI_API_KEY',
-  'PI_LLM_ANTHROPIC_API_KEY',
-  'PI_LLM_DEEPSEEK_API_KEY',
-  'PI_LLM_GEMINI_API_KEY',
-  'PI_LLM_OPENROUTER_API_KEY',
-  'S3_SECRET_KEY',
-  'STORAGE_FETCH_KEY',
-  'GIT_GATEWAY_ADMIN_TOKEN',
-  'ADMIN_TOKEN',
-  'AUTH_SESSION_SECRET',
-  'PROXY_API_KEY',
-  'PROXY_ACCESS_KEY',
-  'GH_TOKEN',
-  'GITHUB_TOKEN',
-  'GH_CONFIG_DIR',
 ]);
+
+export const FOREIGN_CONTAINER_PREFIXES = [
+  'NGINX_',
+  'ATLAS_',
+  'S3_',
+  'GITGW_',
+  'SANDBOX_',
+];
+
+export function isForeignContainerEnvKey(key) {
+  const ku = String(key || '').toUpperCase();
+  return FOREIGN_CONTAINER_PREFIXES.some((prefix) => ku.startsWith(prefix));
+}
 
 export const PI_LLM_ENV_MAPPING = [
   ['PI_LLM_OPENAI_API_KEY', 'OPENAI_API_KEY'],
@@ -288,14 +282,14 @@ export function buildSanitizedChildEnv(
 ) {
   const out = {};
   const allowSetUpper = new Set([...BASE_SAFE_ENV_KEYS, ...extraAllowKeys].map((x) => String(x).toUpperCase()));
-  const denySetUpper = new Set(Array.from(SENSITIVE_ENV_DENY).map((x) => x.toUpperCase()));
+  const ownSecretUpper = new Set(Array.from(PI_OWN_SECRET_KEYS).map((x) => x.toUpperCase()));
 
   const hostUpper = new Map();
   for (const [k, v] of Object.entries(hostEnv || {})) {
     if (v === undefined) continue;
     const ku = k.toUpperCase();
     hostUpper.set(ku, v);
-    if (denySetUpper.has(ku) || ku.startsWith('PI_LLM_')) continue;
+    if (ownSecretUpper.has(ku) || ku.startsWith('PI_LLM_') || isForeignContainerEnvKey(ku)) continue;
     if (allowSetUpper.has(ku) || ku.startsWith('PI_PROVIDER_')) {
       out[k] = v;
     }

@@ -467,6 +467,34 @@ export function createFnEngine(config, deps = {}) {
       return true;
     }
 
+    // 1b. Admin-only runtime exec-mode inspection & switch (fork | bwrap; Linux-only bwrap guard for Windows compatibility)
+    if (subPath === '/manage/exec-mode') {
+      if (!requireAdminWithGuard(req, res)) return true;
+      if (method === 'GET') {
+        sendJson(res, 200, { ok: true, ...pool.getExecModeInfo() }, config.corsOrigin);
+        return true;
+      }
+      if (method === 'PUT' || method === 'POST') {
+        let body;
+        try {
+          const raw = await readBodyWithLimit(req, 4096);
+          body = JSON.parse(raw.toString('utf8') || '{}');
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: `Invalid JSON body: ${err?.message || err}` }, config.corsOrigin);
+          return true;
+        }
+        try {
+          const info = pool.setExecMode(body?.mode ?? body?.execMode);
+          sendJson(res, 200, { ok: true, ...info }, config.corsOrigin);
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err?.message || String(err) }, config.corsOrigin);
+        }
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, config.corsOrigin);
+      return true;
+    }
+
     // 2. Developer Console UI (/fn/manage, /fn/manage/, /fn/admin, /fn/admin/)
     if (
       method === 'GET' &&

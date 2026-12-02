@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { resolveFnExecMode, SingleWorkerPool, FnWorkerPoolManager } from '../src/fnWorkerPool.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { compileStopRegex, createPiRunnerServer, isUnsafeStopRegexPattern } from '../src/server.js';
 import { buildFnWorkerEnv } from '../src/fnWorkerPool.js';
-import { buildSanitizedChildEnv, buildPiSpawnSpec, SENSITIVE_ENV_DENY } from '../src/sandbox.js';
+import { buildSanitizedChildEnv, buildPiSpawnSpec, PI_OWN_SECRET_KEYS } from '../src/sandbox.js';
 import { getClientIp } from '../src/auth.js';
 import { inspectWorkspaceGit, writeWorkspaceFile } from '../src/workspaceTools.js';
 
@@ -293,9 +295,9 @@ test('PI-P0-1 & PI-P0-5: scoped PI_FN_TRIGGER_KEY cannot create sessions or set 
   }
 });
 
-test('PI-P0-2: buildFnWorkerEnv enforces SENSITIVE_ENV_DENY above any allowlist and blocks PI_LLM_*', () => {
-  assert.ok(SENSITIVE_ENV_DENY.has('PI_ATLAS_AGENT_API_KEY'));
-  assert.ok(SENSITIVE_ENV_DENY.has('PI_LLM_OPENAI_API_KEY'));
+test('PI-P0-2: buildFnWorkerEnv enforces PI_OWN_SECRET_KEYS above any allowlist and blocks PI_LLM_*', () => {
+  assert.ok(PI_OWN_SECRET_KEYS.has('PI_ATLAS_AGENT_API_KEY'));
+  assert.ok(PI_OWN_SECRET_KEYS.has('PI_ADMIN_KEY'));
 
   const env = buildFnWorkerEnv(
     {
@@ -307,7 +309,7 @@ test('PI-P0-2: buildFnWorkerEnv enforces SENSITIVE_ENV_DENY above any allowlist 
       PI_LLM_OPENAI_API_KEY: 'sk-openai',
       PI_LLM_CUSTOM_KEY: 'sk-custom',
       OPENAI_API_KEY: 'sk-raw-openai',
-      GH_TOKEN: 'ghp-secret',
+      GITGW_GH_TOKEN: 'ghp-secret',
       PI_FN_ATLAS_URL: 'http://atlas:8787',
       PI_FN_GITGW_URL: 'http://gitgw:8080',
       PI_FN_SELF_URL: 'http://127.0.0.1:4000',
@@ -337,7 +339,7 @@ test('PI-P0-2: buildFnWorkerEnv enforces SENSITIVE_ENV_DENY above any allowlist 
   assert.equal(env.PI_LLM_OPENAI_API_KEY, undefined);
   assert.equal(env.PI_LLM_CUSTOM_KEY, undefined);
   assert.equal(env.OPENAI_API_KEY, undefined);
-  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.GITGW_GH_TOKEN, undefined);
   assert.equal(env.ELYFN_FN_LEGACY, undefined);
 
   assert.equal(env.PATH, '/usr/bin');
@@ -477,4 +479,184 @@ test('P1 fixes: X-Real-IP opt-in, compileStopRegex ReDoS rejection, and workspac
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+import { FOREIGN_CONTAINER_PREFIXES } from '../src/sandbox.js';
+import { runWorkspaceCommand } from '../src/workspaceTools.js';
+
+test('PI-LOCK: PI_OWN_SECRET_KEYS contains ONLY PI_* secrets and rejects all foreign container prefixes', () => {
+  for (const key of PI_OWN_SECRET_KEYS) {
+    assert.ok(key.startsWith('PI_'), `non-PI key leaked into PI_OWN_SECRET_KEYS: ${key}`);
+  }
+  assert.deepEqual(FOREIGN_CONTAINER_PREFIXES, ['NGINX_', 'ATLAS_', 'S3_', 'GITGW_', 'SANDBOX_']);
+
+  const mixedHostEnv = {
+    PATH: process.env.PATH,
+    PI_ADMIN_KEY: 'pi-admin-secret-123456',
+    PI_FN_ADMIN_KEY: 'pi-fn-admin-secret-123456',
+    PI_FN_EXEC_KEY: 'pi-fn-exec-secret-123456',
+    PI_LLM_OPENAI_API_KEY: 'sk-test-123456',
+    PI_FN_SELF_URL: 'http://127.0.0.1:4000',
+    PI_FN_TRIGGER_KEY: 'scoped-trigger-123456',
+    NGINX_GIT_OWNER: 'Hana-ame',
+    ATLAS_SESSION_SECRET: 'atlas-secret-123456',
+    S3_SECRET_KEY: 's3-secret-123456',
+    GITGW_ADMIN_TOKEN: 'gitgw-secret-123456',
+    SANDBOX_PI_RUNNER_PORT: '4000',
+  };
+
+  // Even if someone passes foreign keys in allowlist, both sandbox & fnWorkerPool must drop them
+  const foreignAllow = ['NGINX_GIT_OWNER', 'ATLAS_SESSION_SECRET', 'S3_SECRET_KEY', 'GITGW_ADMIN_TOKEN', 'SANDBOX_PI_RUNNER_PORT', 'PI_ADMIN_KEY', 'PI_LLM_OPENAI_API_KEY'];
+  const childEnv = buildSanitizedChildEnv(mixedHostEnv, os.tmpdir(), foreignAllow);
+  for (const k of ['NGINX_GIT_OWNER', 'ATLAS_SESSION_SECRET', 'S3_SECRET_KEY', 'GITGW_ADMIN_TOKEN', 'SANDBOX_PI_RUNNER_PORT', 'PI_ADMIN_KEY', 'PI_FN_ADMIN_KEY', 'PI_LLM_OPENAI_API_KEY']) {
+    assert.equal(childEnv[k], undefined, `buildSanitizedChildEnv must drop ${k}`);
+  }
+
+  const workerEnv = buildFnWorkerEnv(mixedHostEnv, foreignAllow);
+  for (const k of ['NGINX_GIT_OWNER', 'ATLAS_SESSION_SECRET', 'S3_SECRET_KEY', 'GITGW_ADMIN_TOKEN', 'SANDBOX_PI_RUNNER_PORT', 'PI_ADMIN_KEY', 'PI_FN_ADMIN_KEY', 'PI_FN_EXEC_KEY', 'PI_LLM_OPENAI_API_KEY']) {
+    assert.equal(workerEnv[k], undefined, `buildFnWorkerEnv must drop ${k}`);
+  }
+  assert.equal(workerEnv.PI_FN_SELF_URL, 'http://127.0.0.1:4000');
+  assert.equal(workerEnv.PI_FN_TRIGGER_KEY, 'scoped-trigger-123456');
+});
+
+test('PI-LOCK: workspaceTools timeout kills process group cleanly without hanging on grandchildren', async () => {
+  if (process.platform === 'win32') return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-pgkill-test-'));
+  try {
+    const t0 = Date.now();
+    const res = await runWorkspaceCommand(tmpDir, 'sleep 30 & wait', 1000);
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, false);
+    assert.match(String(res.error || ''), /timed out/i);
+    assert.ok(elapsed < 5000, `process group kill took too long (${elapsed}ms), grandchild may have leaked`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+import { buildFnWorkerSandboxSpec } from '../src/fnWorkerPool.js';
+import { FnJobStore, boundJobResult } from '../src/fnJobStore.js';
+
+test('PI-V6-LOCK: fnWorkerSandboxSpec enforces bwrap PID/IPC/UTS isolation & fnJobStore UTF-8 safe truncation + maxJobs cap', () => {
+  const spec = buildFnWorkerSandboxSpec('/tmp/fn-test', { unshareNet: true });
+  assert.equal(spec.cmd, 'bwrap');
+  assert.ok(spec.args.includes('--unshare-pid'));
+  assert.ok(spec.args.includes('--unshare-ipc'));
+  assert.ok(spec.args.includes('--unshare-uts'));
+  assert.ok(spec.args.includes('--unshare-net'));
+
+  // UTF-8 safe truncation: Chinese 3-byte chars never produce U+FFFD
+  const zh = '你好世界'.repeat(50);
+  const tr = boundJobResult(zh, 10);
+  assert.equal(tr.truncated, true);
+  assert.equal(tr.preview.includes('\uFFFD'), false, 'truncated UTF-8 preview must not contain replacement char');
+
+  // Hard maxJobs cap when all jobs are running
+  const js = new FnJobStore({ maxJobs: 2, ttlMs: 60_000 });
+  try {
+    js.create({ folder: 'a', name: 'f1' });
+    js.create({ folder: 'a', name: 'f2' });
+    assert.throws(() => js.create({ folder: 'a', name: 'f3' }), /Async job store full/);
+  } finally {
+    js.dispose();
+  }
+});
+
+import { JsonRpcStdioProcess } from '../src/acpBridge.js';
+
+test('PI-V7-LOCK: acpBridge returns JSON-RPC -32601 Method not found for unrecognized server RPCs', () => {
+  const written = [];
+  const fakeBridge = Object.create(JsonRpcStdioProcess.prototype);
+  fakeBridge.backend = 'test-acp';
+  fakeBridge._rpcWrite = (obj) => written.push(obj);
+  fakeBridge._rpcRespond = () => { throw new Error('must not send empty success {} for unknown RPC'); };
+
+  fakeBridge._handleServerRequest({ id: 99, method: 'unknown/custom_rpc', params: {} });
+  assert.equal(written.length, 1);
+  assert.equal(written[0].id, 99);
+  assert.equal(written[0].error?.code, -32601);
+  assert.match(written[0].error?.message || '', /Method not found/);
+});
+
+test('PI_FN_EXEC_MODE defaults to fork, allows bwrap, and rejects invalid modes fail-closed', () => {
+  assert.equal(resolveFnExecMode(undefined), 'fork');
+  assert.equal(resolveFnExecMode(''), 'fork');
+  assert.equal(resolveFnExecMode('FORK'), 'fork');
+  assert.equal(resolveFnExecMode('bwrap'), 'bwrap');
+  assert.throws(() => resolveFnExecMode('docker'), /Invalid PI_FN_EXEC_MODE/);
+});
+
+test('FnWorkerPoolManager wires execMode=fork (default) and execMode=bwrap into real _spawnWorker dispatch', async () => {
+  const defaultMgr = new FnWorkerPoolManager({ fnMinWorkers: 0, fnBaseDir: '/tmp/fn-test' });
+  assert.equal(defaultMgr.stats().execMode, 'fork');
+  assert.equal(defaultMgr.stats().execute.execMode, 'fork');
+  await defaultMgr.shutdown();
+
+  const spawnCalls = [];
+  const fakeSpawn = (cmd, args, opts) => {
+    spawnCalls.push({ cmd, args, opts });
+    const fakeChild = new EventEmitter();
+    fakeChild.stderr = new EventEmitter();
+    fakeChild.stderr.resume = () => {};
+    fakeChild.connected = false;
+    fakeChild.kill = () => { fakeChild.emit('exit', 0, null); };
+    return fakeChild;
+  };
+  const bwrapPool = new SingleWorkerPool({
+    name: 'bwrap-test',
+    minWorkers: 0,
+    maxWorkers: 1,
+    execMode: 'bwrap',
+    fnBaseDir: '/tmp/fn-bwrap-dir',
+    bwrapPath: '/usr/bin/bwrap',
+    unshareNet: false,
+    maxMemMb: 96,
+    spawnImpl: fakeSpawn,
+  });
+  bwrapPool._spawnWorker();
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].cmd, '/usr/bin/bwrap');
+  assert.ok(spawnCalls[0].args.includes('--unshare-pid'));
+  assert.ok(spawnCalls[0].args.includes('--die-with-parent'));
+  assert.ok(!spawnCalls[0].args.includes('--unshare-net'), 'default bwrap must keep external network');
+  assert.ok(spawnCalls[0].args.includes('--max-old-space-size=96'));
+  assert.deepEqual(spawnCalls[0].opts.stdio, ['ignore', 'ignore', 'pipe', 'ipc']);
+  assert.equal(bwrapPool.stats().execMode, 'bwrap');
+  await bwrapPool.shutdown();
+});
+
+test('PI_FN_EXEC_MODE rejects bwrap on Windows/macOS and supports runtime setExecMode() toggle inside pi-runner', async () => {
+  assert.equal(resolveFnExecMode(undefined, { platform: 'win32' }), 'fork');
+  assert.throws(
+    () => resolveFnExecMode('bwrap', { platform: 'win32' }),
+    /only supported on Linux.*win32/
+  );
+  assert.throws(
+    () => resolveFnExecMode('bwrap', { platform: 'linux', bwrapAvailable: false }),
+    /bwrap binary is not available/
+  );
+
+  // Windows host manager: default fork, switching to bwrap fails cleanly
+  const winMgr = new FnWorkerPoolManager({ fnMinWorkers: 0, fnBaseDir: '/tmp/fn-win', platform: 'win32' });
+  assert.equal(winMgr.getExecModeInfo().execMode, 'fork');
+  assert.equal(winMgr.getExecModeInfo().bwrapSupported, false);
+  assert.deepEqual(winMgr.getExecModeInfo().availableModes, ['fork']);
+  assert.throws(() => winMgr.setExecMode('bwrap'), /only supported on Linux/);
+  await winMgr.shutdown();
+
+  // Linux host manager with bwrap available: runtime switch fork <-> bwrap succeeds
+  const linuxMgr = new FnWorkerPoolManager({
+    fnMinWorkers: 0,
+    fnBaseDir: '/tmp/fn-linux',
+    platform: 'linux',
+    bwrapAvailable: true,
+  });
+  assert.equal(linuxMgr.getExecModeInfo().execMode, 'fork');
+  assert.deepEqual(linuxMgr.getExecModeInfo().availableModes, ['fork', 'bwrap']);
+  const switched = linuxMgr.setExecMode('bwrap');
+  assert.equal(switched.execMode, 'bwrap');
+  assert.equal(linuxMgr.stats().execute.execMode, 'bwrap');
+  assert.equal(linuxMgr.setExecMode('fork').execMode, 'fork');
+  await linuxMgr.shutdown();
 });

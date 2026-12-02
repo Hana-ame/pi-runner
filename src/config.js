@@ -12,7 +12,7 @@
  *   - `PI_FN_EXEC_KEY` unset denies `/fn/*` execution by default (fail-closed).
  * - In explicit no-auth mode (`PI_NO_AUTH=true|1`, CI/self-test only):
  *   - Skips key startup checks and bypasses `/pi/admin/*` and `/fn/*` auth gates.
- *   - NEVER disables `SENSITIVE_ENV_DENY`, `bwrap`, `PI_ALLOWED_WORKDIR_ROOTS`, or JSONL/SSE limits.
+ *   - NEVER disables `PI_OWN_SECRET_KEYS` / foreign-prefix isolation, `bwrap`, `PI_ALLOWED_WORKDIR_ROOTS`, or JSONL/SSE limits.
  */
 
 import os from 'node:os';
@@ -157,6 +157,12 @@ export function loadConfig(env = process.env) {
     elyfnInstallPath: String(env.PI_FN_INSTALL_PI_PATH || '/fn/setup/install-pi?async=1').trim(),
     // Built-in JS/TS function engine (strictly PI_FN_* prefix, zero ELYFN_* fallback)
     fnBaseDir: path.resolve(env.PI_FN_BASE_DIR || path.join(dataDir, 'functions')),
+    fnExecMode: (() => {
+      const m = String(env.PI_FN_EXEC_MODE ?? '').trim().toLowerCase();
+      if (!m) return 'fork';
+      if (m === 'fork' || m === 'bwrap') return m;
+      throw new Error(`Invalid PI_FN_EXEC_MODE="${env.PI_FN_EXEC_MODE}": expected "fork" or "bwrap"`);
+    })(),
     // Independent function-management admin key (NEVER falls back to PI_ADMIN_KEY)
     fnAdminKey: String(env.PI_FN_ADMIN_KEY || '').trim(),
     // Scoped trigger key passed to function workers (allows existing-session prompt/observe only)
