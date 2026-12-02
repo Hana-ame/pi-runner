@@ -20,7 +20,15 @@ export function boundJobResult(result, maxBytes = MAX_JOB_RESULT_BYTES) {
   const byteLen = Buffer.byteLength(serialized, 'utf8');
   if (byteLen <= maxBytes) return result;
 
-  const preview = Buffer.from(serialized, 'utf8').subarray(0, maxBytes).toString('utf8');
+  // Code-point safe UTF-8 truncation to avoid split multi-byte replacement chars (U+FFFD)
+  let preview = '';
+  let accBytes = 0;
+  for (const ch of serialized) {
+    const cb = Buffer.byteLength(ch, 'utf8');
+    if (accBytes + cb > maxBytes) break;
+    preview += ch;
+    accBytes += cb;
+  }
   return {
     truncated: true,
     maxBytes,
@@ -69,6 +77,9 @@ export class FnJobStore {
 
   create({ folder, name }) {
     this._evictForInsert();
+    if (this.jobs.size >= this.maxJobs) {
+      throw Object.assign(new Error(`Async job store full (maxJobs=${this.maxJobs})`), { status: 429 });
+    }
     const now = Date.now();
     const id = crypto.randomUUID();
     const job = {

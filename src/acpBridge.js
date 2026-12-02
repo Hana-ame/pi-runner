@@ -391,8 +391,12 @@ export class JsonRpcStdioProcess {
       return;
     }
 
-    // Default safe ack for unknown server requests so server doesn't hang
-    this._rpcRespond(msg.id, {});
+    // Standard JSON-RPC -32601 Method not found for unrecognized server requests (PI-P1-7)
+    this._rpcWrite({
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    });
   }
 
   _handleNotification(method, params) {

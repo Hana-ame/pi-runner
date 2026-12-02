@@ -134,21 +134,18 @@ export function resolveCrossPlatformSpawn(binPath, args = [], opts = {}) {
  * Cross-platform child process termination helper.
  */
 export function safeKillChild(child, signal = 'SIGTERM') {
-  if (!child || child.killed) return false;
-  try {
-    if (IS_WINDOWS) {
-      // Windows does not deliver POSIX SIGINT/SIGTERM cleanly to detached console children
-      child.kill();
-    } else {
-      child.kill(signal);
-    }
-    return true;
-  } catch {
+  if (!child || !child.pid) return;
+  if (process.platform !== 'win32') {
     try {
-      child.kill();
-      return true;
+      process.kill(-child.pid, signal);
+      return;
     } catch {
-      return false;
+      // fall through to direct child.kill
     }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // ignore already-exited child
   }
 }
