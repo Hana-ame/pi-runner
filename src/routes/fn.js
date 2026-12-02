@@ -277,10 +277,12 @@ export function createFnEngine(config, deps = {}) {
   }
 
   function getEffectiveFnAdminKey() {
-    return config.fnAdminKey || config.adminKey || '';
+    // Strictly separated: PI_FN_ADMIN_KEY NEVER falls back to PI_ADMIN_KEY
+    return config.fnAdminKey || '';
   }
 
   function isAdminAuthorized(req) {
+    if (config.noAuth) return true;
     const expected = getEffectiveFnAdminKey();
     if (!expected) return false;
     const provided = extractAdminKey(req);
@@ -288,13 +290,15 @@ export function createFnEngine(config, deps = {}) {
   }
 
   function requireAdminWithGuard(req, res) {
+    if (config.noAuth) return true;
     if (!getEffectiveFnAdminKey()) {
-      sendJson(res, 403, { error: 'Forbidden: PI_FN_ADMIN_KEY / PI_ADMIN_KEY is not configured' }, config.corsOrigin);
+      sendJson(res, 403, { error: 'Forbidden: PI_FN_ADMIN_KEY is not configured' }, config.corsOrigin);
       return false;
     }
     const clientIp = getClientIp(req, {
       trustProxyHops: config.trustProxyHops,
       trustedProxies: config.trustedProxies,
+      trustXRealIp: config.trustXRealIp,
     });
     const lockState = adminAuthGuard.checkLocked(clientIp);
     if (lockState.locked) {
@@ -329,7 +333,7 @@ export function createFnEngine(config, deps = {}) {
         res,
         401,
         {
-          error: 'Unauthorized: invalid or missing admin key',
+          error: 'Unauthorized: invalid or missing PI_FN_ADMIN_KEY',
           remainingAttempts: failRes.remainingAttempts,
         },
         config.corsOrigin
@@ -341,13 +345,66 @@ export function createFnEngine(config, deps = {}) {
   }
 
   function isExecAuthorized(req) {
-    if (!config.fnExecKey) return true;
+    if (config.noAuth) return true;
+    if (!config.fnExecKey) return false;
     const provided = extractAdminKey(req);
-    const fnAdmin = getEffectiveFnAdminKey();
-    return (
-      timingSafeSecretEqual(provided, config.fnExecKey) ||
-      (Boolean(fnAdmin) && timingSafeSecretEqual(provided, fnAdmin))
-    );
+    // PI-P0-3: Strictly accept PI_FN_EXEC_KEY only (never PI_ADMIN_KEY or PI_FN_ADMIN_KEY)
+    return timingSafeSecretEqual(provided, config.fnExecKey);
+  }
+
+  function requireExecWithGuard(req, res) {
+    if (config.noAuth) return true;
+    if (!config.fnExecKey) {
+      sendJson(res, 403, { error: 'Forbidden: PI_FN_EXEC_KEY is not configured' }, config.corsOrigin);
+      return false;
+    }
+    const clientIp = getClientIp(req, {
+      trustProxyHops: config.trustProxyHops,
+      trustedProxies: config.trustedProxies,
+      trustXRealIp: config.trustXRealIp,
+    });
+    const lockState = adminAuthGuard.checkLocked(clientIp);
+    if (lockState.locked) {
+      res.setHeader('Retry-After', String(lockState.retryAfterSec));
+      sendJson(
+        res,
+        429,
+        {
+          error: `Too many failed authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
+          retryAfterSec: lockState.retryAfterSec,
+        },
+        config.corsOrigin
+      );
+      return false;
+    }
+    if (!isExecAuthorized(req)) {
+      const failRes = adminAuthGuard.recordFailure(clientIp);
+      if (failRes.locked) {
+        res.setHeader('Retry-After', String(failRes.retryAfterSec));
+        sendJson(
+          res,
+          429,
+          {
+            error: `Too many failed authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
+            retryAfterSec: failRes.retryAfterSec,
+          },
+          config.corsOrigin
+        );
+        return false;
+      }
+      sendJson(
+        res,
+        401,
+        {
+          error: 'Unauthorized: invalid execute key',
+          remainingAttempts: failRes.remainingAttempts,
+        },
+        config.corsOrigin
+      );
+      return false;
+    }
+    adminAuthGuard.recordSuccess(clientIp);
+    return true;
   }
 
   async function scanDeployedFunctions() {
@@ -393,8 +450,7 @@ export function createFnEngine(config, deps = {}) {
 
     // 1. Health / Pool Stats
     if (method === 'GET' && (subPath === '/' || subPath === '/health' || subPath === '/stats')) {
-      if (subPath === '/stats' && !isExecAuthorized(req)) {
-        sendJson(res, 401, { error: 'Unauthorized: invalid execute key' }, config.corsOrigin);
+      if (subPath === '/stats' && !requireExecWithGuard(req, res)) {
         return true;
       }
       sendJson(
@@ -403,6 +459,7 @@ export function createFnEngine(config, deps = {}) {
         {
           ok: true,
           engine: 'pi-runner-fn',
+          no_auth: Boolean(config.noAuth),
           pools: pool.stats(),
         },
         config.corsOrigin
@@ -426,10 +483,9 @@ export function createFnEngine(config, deps = {}) {
       return true;
     }
 
-    // 3. Read-only Catalog (elyfn-compatible format: { success: true, count, functions, endpoints })
+    // 3. Read-only Catalog
     if (method === 'GET' && subPath === '/catalog') {
-      if (!isExecAuthorized(req)) {
-        sendJson(res, 401, { error: 'Unauthorized: invalid execute key' }, config.corsOrigin);
+      if (!requireExecWithGuard(req, res)) {
         return true;
       }
       const raw = await scanDeployedFunctions();
@@ -470,11 +526,10 @@ export function createFnEngine(config, deps = {}) {
       return true;
     }
 
-    // 4b. Async Job Detail: GET /jobs/:id (exec/admin)
+    // 4b. Async Job Detail: GET /jobs/:id (exec)
     const jobMatch = subPath.match(/^\/jobs\/([^/]+)$/);
     if (method === 'GET' && jobMatch) {
-      if (!isExecAuthorized(req)) {
-        sendJson(res, 401, { error: 'Unauthorized: invalid execute key' }, config.corsOrigin);
+      if (!requireExecWithGuard(req, res)) {
         return true;
       }
       const decodedId = safeDecode(jobMatch[1]);
@@ -716,10 +771,9 @@ export function createFnEngine(config, deps = {}) {
       return true;
     }
 
-    // 6c. POST execute (Exec / Admin)
+    // 6c. POST execute (Exec)
     if (method === 'POST') {
-      if (!isExecAuthorized(req)) {
-        sendJson(res, 401, { error: 'Unauthorized: invalid execute key' }, config.corsOrigin);
+      if (!requireExecWithGuard(req, res)) {
         return true;
       }
       if (!FOLDER_RE.test(folder) || !FUNC_NAME_RE.test(filename)) {

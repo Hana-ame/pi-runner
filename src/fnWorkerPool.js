@@ -15,6 +15,7 @@ import { fork } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SENSITIVE_ENV_DENY } from './sandbox.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,9 +35,25 @@ const SAFE_BASE_ENV_UPPER = new Set([
   'LC_ALL',
   'LC_CTYPE',
   'AGY_PATH',
-  'PI_PATH',
+  'PI_BIN_PATH',
   'GH_CLI_PATH',
 ]);
+
+// Blacklist strictly supersedes any allowlist in buildFnWorkerEnv (PI-P0-2).
+// PI_FN_TRIGGER_KEY is intentionally exempted so workers can call back scoped session triggers.
+const FN_WORKER_DENY_UPPER = new Set([
+  ...Array.from(SENSITIVE_ENV_DENY).map((k) => String(k).toUpperCase()),
+  'PI_FN_ADMIN_KEY',
+  'PI_FN_EXEC_KEY',
+  'PI_ATLAS_AGENT_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENROUTER_API_KEY',
+]);
+FN_WORKER_DENY_UPPER.delete('PI_FN_TRIGGER_KEY');
 
 export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platform = process.platform) {
   const allowArr = Array.isArray(allowList) ? allowList : [];
@@ -46,18 +63,21 @@ export function buildFnWorkerEnv(sourceEnv = process.env, allowList = [], platfo
   for (const [key, value] of Object.entries(sourceEnv || {})) {
     if (value === undefined) continue;
     const upperKey = key.toUpperCase();
+    // Deny list always takes priority over any allowlist
+    if (FN_WORKER_DENY_UPPER.has(upperKey) || upperKey.startsWith('PI_LLM_')) {
+      continue;
+    }
     const isSafeBase = SAFE_BASE_ENV_UPPER.has(upperKey);
     const isBuiltinFnVar =
       upperKey === 'PI_FN_ATLAS_URL' ||
-      upperKey === 'PI_FN_GIT_GATEWAY_URL' ||
-      upperKey === 'PI_FN_PI_RUNNER_URL' ||
-      upperKey === 'PI_FN_PI_ADMIN_KEY' ||
+      upperKey === 'PI_FN_GITGW_URL' ||
+      upperKey === 'PI_FN_SELF_URL' ||
+      upperKey === 'PI_FN_TRIGGER_KEY' ||
       upperKey === 'PI_FN_ALLOWED_HOSTS';
     const isFnPrefixed =
       isBuiltinFnVar ||
       key.startsWith('PI_FN_USER_') ||
-      key.startsWith('ELYFN_FN_') ||
-      (platform === 'win32' && (upperKey.startsWith('PI_FN_USER_') || upperKey.startsWith('ELYFN_FN_')));
+      (platform === 'win32' && upperKey.startsWith('PI_FN_USER_'));
     const isExplicitlyAllowed = allowSet.has(key) || (allowUpperSet ? allowUpperSet.has(upperKey) : false);
     if (isSafeBase || isFnPrefixed || isExplicitlyAllowed) {
       cleanEnv[key] = String(value);

@@ -2,17 +2,26 @@
 /**
  * @file index.js
  * @description Entrypoint for pi-runner (4th persistent service in atlas-workshop).
- * Enforces fail-closed startup: refuses to bind if PI_ADMIN_KEY is missing, placeholder, or < 16 chars.
+ * Enforces fail-closed startup unless explicit PI_NO_AUTH=true is enabled for CI/self-test.
  */
 
-import { loadConfig, validateAdminKey } from './src/config.js';
+import { loadConfig, validateAdminKey, validateSecretKey } from './src/config.js';
 import { createPiRunnerServer } from './src/server.js';
 
 const config = loadConfig(process.env);
-const keyCheck = validateAdminKey(config.adminKey);
-if (!keyCheck.ok) {
-  console.error(`[pi-runner] FATAL: ${keyCheck.error}`);
-  process.exit(1);
+if (!config.noAuth) {
+  const keyCheck = validateAdminKey(config.adminKey);
+  if (!keyCheck.ok) {
+    console.error(`[pi-runner] FATAL: ${keyCheck.error}`);
+    process.exit(1);
+  }
+  if (config.fnAdminKey) {
+    const fnKeyCheck = validateSecretKey(config.fnAdminKey, 'PI_FN_ADMIN_KEY');
+    if (!fnKeyCheck.ok) {
+      console.error(`[pi-runner] FATAL: ${fnKeyCheck.error}`);
+      process.exit(1);
+    }
+  }
 }
 
 let instance;
@@ -27,7 +36,7 @@ const { server, closeAll } = instance;
 
 server.listen(config.port, config.host, () => {
   console.log(
-    `[pi-runner] listening on http://${config.host}:${config.port} (atlas=${config.atlasBaseUrl}, sandbox=${config.sandboxMode}, publicEnabled=${config.publicEnabled}, adminAuth=enforced)`
+    `[pi-runner] listening on http://${config.host}:${config.port} (atlas=${config.atlasBaseUrl}, sandbox=${config.sandboxMode}, publicEnabled=${config.publicEnabled}, adminAuth=${config.noAuth ? 'NO-AUTH' : 'enforced'})`
   );
 });
 

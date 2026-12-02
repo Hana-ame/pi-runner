@@ -96,13 +96,14 @@ test('auth & sandbox helpers enforce constant-time comparison, safe IDs, and sec
       PATH: '/usr/bin',
       PI_ADMIN_KEY: 'top-secret',
       GH_TOKEN: 'ghp_secret',
-      OPENAI_API_KEY: 'sk-test',
+      PI_LLM_OPENAI_API_KEY: 'sk-test',
     },
     '/tmp/ws-1'
   );
   assert.equal(env.PI_ADMIN_KEY, undefined);
   assert.equal(env.GH_TOKEN, undefined);
   assert.equal(env.OPENAI_API_KEY, 'sk-test');
+  assert.equal(env.PI_LLM_OPENAI_API_KEY, undefined);
   assert.equal(env.HOME, '/tmp/ws-1');
 });
 
@@ -133,11 +134,11 @@ test('Public Restricted Mode enforces authoritative blueprint policy, input whit
   };
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'admin-secret-key',
     PI_PUBLIC_ENABLED: 'true',
     PI_SANDBOX_MODE: 'direct',
-    ATLAS_BASE_URL: 'http://atlas.local',
+    PI_ATLAS_BASE_URL: 'http://atlas.local',
   });
 
   const { server, closeAll } = createPiRunnerServer(cfg, {
@@ -210,7 +211,7 @@ test('Full Admin Mode requires X-Pi-Admin-Key and supports prompt, steer, ui-res
   const fakePi = createFakePiScript(tmpDir);
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'super-admin-token',
     PI_SANDBOX_MODE: 'direct',
   });
@@ -298,10 +299,11 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
   const { resolveGuestToolsArg, hasWorkspaceMcpConfig, getWorkspaceMcpConfigPath } = await import('../src/sandbox.js');
   const { extractTextDelta, extractThinkingDelta } = await import('../src/server.js');
 
-  // 1. Key separation: PI_ADMIN_KEY must NOT fall back to AGENT_API_KEY
-  const cfgNoAdmin = loadConfig({ AGENT_API_KEY: 'atlas-only-key' });
+  // 1. Key separation: PI_ADMIN_KEY must NOT fall back to PI_ATLAS_AGENT_API_KEY (and legacy AGENT_API_KEY is deprecated)
+  const cfgNoAdmin = loadConfig({ PI_ATLAS_AGENT_API_KEY: 'atlas-only-key' });
   assert.equal(cfgNoAdmin.adminKey, '');
   assert.equal(cfgNoAdmin.atlasAgentApiKey, 'atlas-only-key');
+  assert.equal(loadConfig({ AGENT_API_KEY: 'legacy-only' }).atlasAgentApiKey, '');
 
   // 2. Guest tool allowlist strictly clamps unknown/bash profiles to readonly
   assert.equal(resolveGuestToolsArg('none'), '');
@@ -350,10 +352,10 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
   );
 
   const config = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'strict-pi-admin-key-020',
-    ATLAS_AGENT_API_KEY: 'separate-atlas-key',
-    ATLAS_BASE_URL: 'http://127.0.0.1:8787',
+    PI_ATLAS_AGENT_API_KEY: 'separate-atlas-key',
+    PI_ATLAS_BASE_URL: 'http://127.0.0.1:8787',
     PI_SANDBOX_MODE: 'direct',
   });
 
@@ -509,7 +511,7 @@ test('v0.4.0: workspace files/preview/git, host-sessions, rename/export, Last-Ev
   );
 
   const config = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_CODING_AGENT_DIR: hostPiDir,
     PI_ADMIN_KEY: 'v040-admin-key-12345',
     PI_FRAME_ANCESTORS: "'self' http://localhost:8080",
@@ -607,7 +609,7 @@ test('v0.5.0: standalone editor site (/pi/editor), file create/save/409 conflict
   const { loadConfig } = await import('../src/config.js');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-v050-'));
   const config = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v050-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
   });
@@ -725,20 +727,26 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
   );
 
   // --- Trusted proxy (loopback or allowlisted) + trustProxyHops > 0 ---
+  // By default (trustXRealIp: false), X-Real-IP is NOT trusted blindly; XFF right-to-left is used.
   assert.equal(
     getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
-    '203.0.113.7',
-    'X-Real-IP must be trusted from loopback proxy when trustProxyHops > 0'
+    '127.0.0.1',
+    'X-Real-IP must be ignored by default unless trustXRealIp is explicitly enabled'
   );
   assert.equal(
-    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '10.0.0.5'), { trustProxyHops: 1, trustedProxies: ['10.0.0.5'] }),
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1, trustXRealIp: true }),
     '203.0.113.7',
-    'X-Real-IP must be trusted from explicitly allowlisted proxy IP'
+    'X-Real-IP must be trusted from loopback proxy when trustXRealIp=true and trustProxyHops > 0'
   );
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '10.0.0.5'), { trustProxyHops: 1, trustedProxies: ['10.0.0.5'], trustXRealIp: true }),
     '203.0.113.7',
-    'forged XFF leftmost entry must not win over X-Real-IP'
+    'X-Real-IP must be trusted from explicitly allowlisted proxy IP when trustXRealIp=true'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '198.51.100.1' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    '203.0.113.7',
+    'forged XFF leftmost entry and untrusted X-Real-IP must not beat rightmost XFF hop'
   );
   assert.equal(
     getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
@@ -958,7 +966,7 @@ rl.on('line', (line) => {
   );
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v081-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockAgyPath,
@@ -1160,7 +1168,7 @@ rl.on('line', (line) => {
   const mockQoder = mockClaudeStyle('qoder');
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v090-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     CODEBUDDY_PATH: mockCodebuddy,
@@ -1307,7 +1315,7 @@ console.log(JSON.stringify({ session_id: 'qoder-one-999', result: 'QODER_ONESHOT
   );
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v100-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockAgy,
@@ -1453,7 +1461,7 @@ rl.on('line', (line) => {
   };
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v110-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     CLAUDE_PATH: makeMockAcp('claude', '-p'),
@@ -1511,10 +1519,10 @@ test('v1.2.0: native Windows spawn/env compatibility + Terminal Passthrough Mode
   const { resolveCrossPlatformSpawn } = await import('../src/platform.js');
   const { buildSanitizedChildEnv, buildHostCliChildEnv } = await import('../src/sandbox.js');
 
-  const addrCfg1 = loadConfig({ PI_RUNNER_ADDR: '0.0.0.0:4555' });
+  const addrCfg1 = loadConfig({ PI_BIND_ADDR: '0.0.0.0:4555' });
   assert.equal(addrCfg1.host, '0.0.0.0');
   assert.equal(addrCfg1.port, 4555);
-  const addrCfg2 = loadConfig({ PI_RUNNER_ADDR: '[::1]:4666' });
+  const addrCfg2 = loadConfig({ PI_BIND_ADDR: '[::1]:4666' });
   assert.equal(addrCfg2.host, '::1');
   assert.equal(addrCfg2.port, 4666);
 
@@ -1567,7 +1575,7 @@ rl.on('line', (line) => {
   );
 
   const cfg = loadConfig({
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'v120-admin-key-12345',
     PI_SANDBOX_MODE: 'direct',
     AGY_PATH: mockTty,
@@ -1622,12 +1630,12 @@ test('SECURITY & RELIABILITY: fail-closed key enforcement, P0-1/P0-2/P1/P2 harde
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-hardening-'));
   try {
     // Core: createPiRunnerServer fails closed without strong key unless allowTestKey: true
-    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: '' })), /PI_ADMIN_KEY/);
-    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'change-me-super-secret' })), /placeholder/i);
-    assert.throws(() => createPiRunnerServer(loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'too-short' })), /at least 16/);
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_DATA_DIR: tmpDir, PI_ADMIN_KEY: '' })), /PI_ADMIN_KEY/);
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'change-me-super-secret' })), /placeholder/i);
+    assert.throws(() => createPiRunnerServer(loadConfig({ PI_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'too-short' })), /at least 16/);
 
     // Core: PI_PUBLIC_ENABLED defaults to false; CORS defaults to ''
-    const defaultCfg = loadConfig({ PI_RUNNER_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'valid-strong-admin-key-1234' });
+    const defaultCfg = loadConfig({ PI_DATA_DIR: tmpDir, PI_ADMIN_KEY: 'valid-strong-admin-key-1234' });
     assert.equal(defaultCfg.publicEnabled, false);
     assert.equal(defaultCfg.corsOrigin, '');
 
@@ -1672,7 +1680,7 @@ test('SECURITY & RELIABILITY: fail-closed key enforcement, P0-1/P0-2/P1/P2 harde
 
     // P1-1, P1-2, P1-5, P1-6, P2: Live server checks
     const srvCfg = loadConfig({
-      PI_RUNNER_DATA_DIR: tmpDir,
+      PI_DATA_DIR: tmpDir,
       PI_ADMIN_KEY: 'valid-strong-admin-key-1234',
       PI_ALLOWED_HOSTS: 'example.com,2001:db8::1',
     });

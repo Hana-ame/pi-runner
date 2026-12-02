@@ -14,8 +14,9 @@ function startTestServer(extraEnv = {}) {
     ...process.env,
     PI_RUNNER_HOST: '127.0.0.1',
     PI_RUNNER_PORT: '0',
-    PI_RUNNER_DATA_DIR: tmpDir,
+    PI_DATA_DIR: tmpDir,
     PI_ADMIN_KEY: 'test-admin-secret-123',
+    PI_FN_ADMIN_KEY: 'test-admin-secret-123',
     PI_FN_EXEC_KEY: 'test-exec-secret-456',
     PI_FN_MAX_CONCURRENCY: '2',
     PI_FN_MIN_WORKERS: '1',
@@ -388,7 +389,7 @@ test('terminal-resize route, UI standalonePreview fix, and terminal HTML XSS/hea
 
   // Create a lightweight mock interactive node script for terminal passthrough
   const ctx = await startTestServer({
-    PI_PATH: process.execPath,
+    PI_BIN_PATH: process.execPath,
   });
   const mockCli = path.join(ctx.tmpDir, 'mock-term.mjs');
   fs.writeFileSync(
@@ -460,18 +461,18 @@ test('P0-1/P0-2: buildFnWorkerEnv passes builtin PI_FN_* URLs/key while strippin
     PI_FN_ADMIN_KEY: 'super-secret-fn-admin',
     PI_FN_EXEC_KEY: 'super-secret-exec',
     PI_FN_ATLAS_URL: 'http://workshop:8080',
-    PI_FN_GIT_GATEWAY_URL: 'http://workshop:8080',
-    PI_FN_PI_RUNNER_URL: 'http://127.0.0.1:4000',
-    PI_FN_PI_ADMIN_KEY: 'scoped-fn-key',
+    PI_FN_GITGW_URL: 'http://workshop:8080',
+    PI_FN_SELF_URL: 'http://127.0.0.1:4000',
+    PI_FN_TRIGGER_KEY: 'scoped-fn-key',
     PI_FN_USER_CUSTOM: 'ok',
   });
   assert.equal(env.PI_ADMIN_KEY, undefined);
   assert.equal(env.PI_FN_ADMIN_KEY, undefined);
   assert.equal(env.PI_FN_EXEC_KEY, undefined);
   assert.equal(env.PI_FN_ATLAS_URL, 'http://workshop:8080');
-  assert.equal(env.PI_FN_GIT_GATEWAY_URL, 'http://workshop:8080');
-  assert.equal(env.PI_FN_PI_RUNNER_URL, 'http://127.0.0.1:4000');
-  assert.equal(env.PI_FN_PI_ADMIN_KEY, 'scoped-fn-key');
+  assert.equal(env.PI_FN_GITGW_URL, 'http://workshop:8080');
+  assert.equal(env.PI_FN_SELF_URL, 'http://127.0.0.1:4000');
+  assert.equal(env.PI_FN_TRIGGER_KEY, 'scoped-fn-key');
   assert.equal(env.PI_FN_USER_CUSTOM, 'ok');
   const cfg = loadConfig({});
   assert.equal(cfg.elyfnInstallPath, '/fn/setup/install-pi?async=1');
@@ -495,7 +496,7 @@ test('config: loadConfig reads independent fnAdminKey and scoped fnTriggerKey', 
   const cfg = loadConfig({
     PI_ADMIN_KEY: 'global-admin-secret-123456',
     PI_FN_ADMIN_KEY: 'fn-only-admin-secret-123456',
-    PI_FN_PI_ADMIN_KEY: 'scoped-trigger-secret-123456',
+    PI_FN_TRIGGER_KEY: 'scoped-trigger-secret-123456',
   });
   assert.equal(cfg.fnAdminKey, 'fn-only-admin-secret-123456');
   assert.equal(cfg.fnTriggerKey, 'scoped-trigger-secret-123456');

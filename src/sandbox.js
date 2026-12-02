@@ -21,6 +21,7 @@ import { IS_WINDOWS, resolveCrossPlatformSpawn } from './platform.js';
 
 export const SENSITIVE_ENV_DENY = new Set([
   'PI_ADMIN_KEY',
+  'PI_ATLAS_AGENT_API_KEY',
   'AGENT_API_KEY',
   'ATLAS_AGENT_API_KEY',
   'BLUEPRINT_SAVE_KEY',
@@ -28,7 +29,13 @@ export const SENSITIVE_ENV_DENY = new Set([
   'ELYFN_EXEC_KEY',
   'PI_FN_ADMIN_KEY',
   'PI_FN_EXEC_KEY',
+  'PI_FN_TRIGGER_KEY',
   'PI_FN_PI_ADMIN_KEY',
+  'PI_LLM_OPENAI_API_KEY',
+  'PI_LLM_ANTHROPIC_API_KEY',
+  'PI_LLM_DEEPSEEK_API_KEY',
+  'PI_LLM_GEMINI_API_KEY',
+  'PI_LLM_OPENROUTER_API_KEY',
   'S3_SECRET_KEY',
   'STORAGE_FETCH_KEY',
   'GIT_GATEWAY_ADMIN_TOKEN',
@@ -40,6 +47,14 @@ export const SENSITIVE_ENV_DENY = new Set([
   'GITHUB_TOKEN',
   'GH_CONFIG_DIR',
 ]);
+
+export const PI_LLM_ENV_MAPPING = [
+  ['PI_LLM_OPENAI_API_KEY', 'OPENAI_API_KEY'],
+  ['PI_LLM_ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY'],
+  ['PI_LLM_DEEPSEEK_API_KEY', 'DEEPSEEK_API_KEY'],
+  ['PI_LLM_GEMINI_API_KEY', 'GEMINI_API_KEY'],
+  ['PI_LLM_OPENROUTER_API_KEY', 'OPENROUTER_API_KEY'],
+];
 
 const BASE_SAFE_ENV_KEYS = [
   'PATH',
@@ -61,12 +76,6 @@ const BASE_SAFE_ENV_KEYS = [
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'NO_PROXY',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'OPENROUTER_API_KEY',
 ];
 
 const ALLOWED_LLM_KEY_ENV_NAMES = new Set([
@@ -281,12 +290,22 @@ export function buildSanitizedChildEnv(
   const allowSetUpper = new Set([...BASE_SAFE_ENV_KEYS, ...extraAllowKeys].map((x) => String(x).toUpperCase()));
   const denySetUpper = new Set(Array.from(SENSITIVE_ENV_DENY).map((x) => x.toUpperCase()));
 
+  const hostUpper = new Map();
   for (const [k, v] of Object.entries(hostEnv || {})) {
     if (v === undefined) continue;
     const ku = k.toUpperCase();
-    if (denySetUpper.has(ku)) continue;
-    if (allowSetUpper.has(ku) || ku.startsWith('PI_LLM_') || ku.startsWith('PI_PROVIDER_')) {
+    hostUpper.set(ku, v);
+    if (denySetUpper.has(ku) || ku.startsWith('PI_LLM_')) continue;
+    if (allowSetUpper.has(ku) || ku.startsWith('PI_PROVIDER_')) {
       out[k] = v;
+    }
+  }
+
+  // Explicitly map unified PI_LLM_* keys to standard CLI env vars for controlled Agent CLIs only
+  for (const [piKey, cliKey] of PI_LLM_ENV_MAPPING) {
+    const val = hostUpper.get(piKey);
+    if (typeof val === 'string' && val.trim()) {
+      out[cliKey] = val.trim();
     }
   }
 
@@ -471,6 +490,9 @@ export function buildPiSpawnSpec({
   if (useBwrap && bwrapAvailable) {
     const bwrapArgs = [
       '--unshare-pid',
+      '--unshare-ipc',
+      '--unshare-uts',
+      ...(config.sandboxUnshareNet ? ['--unshare-net'] : []),
       '--die-with-parent',
       '--proc', '/proc',
       '--dev', '/dev',

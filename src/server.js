@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { validateAdminKey } from './config.js';
+import { validateAdminKey, validateSecretKey } from './config.js';
 import { createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
 import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
 import {
@@ -58,6 +58,7 @@ import {
   listWorkspaceFiles,
   readGitHeadFile,
   readWorkspaceFilePreview,
+  resolveSafeWorkspacePath,
   runWorkspaceCommand,
   writeWorkspaceFile,
 } from './workspaceTools.js';
@@ -216,14 +217,167 @@ export function extractThinkingDelta(ev) {
   return '';
 }
 
-function compileStopRegex(pattern) {
-  if (!pattern) return null;
+const MAX_STOP_REGEX_LENGTH = 100;
+
+/**
+ * Static ReDoS detector for user-supplied stopRegex patterns.
+ * Rejects backreferences, stacked quantifiers, nested quantifiers inside quantified groups
+ * (e.g. `(a+)+`, `([a-z]+)*`, `(a|aa)+`), and overly long patterns.
+ */
+export function isUnsafeStopRegexPattern(pattern) {
+  if (typeof pattern !== 'string' || !pattern || pattern.length > MAX_STOP_REGEX_LENGTH) {
+    return true;
+  }
+  // Reject numeric backreferences (classic exponential backtracking vector)
+  if (/\\[1-9]/.test(pattern)) return true;
+
+  // Walk the pattern tracking character classes and group nesting depth
+  const stack = []; // { hasQuantifier: boolean, hasAlternation: boolean }
+  let inCharClass = false;
+  let i = 0;
+
+  function isQuantifierAt(idx) {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return true;
+    if (ch === '{') {
+      const rest = pattern.slice(idx);
+      return /^\{\d+(?:,\d*)?\}/.test(rest);
+    }
+    return false;
+  }
+
+  function quantifierLengthAt(idx) {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*' || ch === '?') return 1;
+    if (ch === '{') {
+      const m = pattern.slice(idx).match(/^\{\d+(?:,\d*)?\}/);
+      return m ? m[0].length : 0;
+    }
+    return 0;
+  }
+
+  let prevWasQuantifier = false;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 2;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      i += 1;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      i += 1;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      i += 1;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === '|') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasAlternation = true;
+      }
+      i += 1;
+      prevWasQuantifier = false;
+      continue;
+    }
+    if (ch === ')') {
+      const grp = stack.pop();
+      const nextIdx = i + 1;
+      if (grp && isQuantifierAt(nextIdx)) {
+        // Quantified group containing an inner quantifier or alternation -> reject ReDoS risk
+        if (grp.hasQuantifier || grp.hasAlternation) {
+          return true;
+        }
+        // Mark parent group as containing a quantifier
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasQuantifier = true;
+        }
+      } else if (grp && grp.hasQuantifier && stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      i += 1;
+      prevWasQuantifier = false;
+      continue;
+    }
+    const qLen = quantifierLengthAt(i);
+    if (qLen > 0) {
+      // Allow lazy modifier `?` immediately after a quantifier, reject stacked quantifiers
+      if (ch === '?' && prevWasQuantifier) {
+        i += 1;
+        prevWasQuantifier = false;
+        continue;
+      }
+      if (prevWasQuantifier) {
+        return true;
+      }
+      if (ch !== '?' && stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      i += qLen;
+      prevWasQuantifier = true;
+      continue;
+    }
+    i += 1;
+    prevWasQuantifier = false;
+  }
+
+  return false;
+}
+
+export function compileStopRegex(pattern) {
+  if (!pattern || typeof pattern !== 'string') return null;
+  const trimmed = pattern.trim();
+  if (!trimmed || isUnsafeStopRegexPattern(trimmed)) return null;
   try {
-    return new RegExp(pattern);
+    return new RegExp(trimmed);
   } catch {
     return null;
   }
 }
+
+function resolveAllowedWorkdir(rawWorkdir, allowedRoots = []) {
+  const resolved = path.resolve(String(rawWorkdir));
+  const roots = Array.isArray(allowedRoots) && allowedRoots.length > 0 ? allowedRoots : [];
+  for (const root of roots) {
+    const canonicalRoot = path.resolve(root);
+    const rel = path.relative(canonicalRoot, resolved);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      const safe = resolveSafeWorkspacePath(canonicalRoot, rel);
+      if (safe) return { ok: true, dir: safe };
+    }
+  }
+  return {
+    ok: false,
+    status: 403,
+    error: 'Forbidden: workdir is outside PI_ALLOWED_WORKDIR_ROOTS',
+  };
+}
+
+const SCOPED_TRIGGER_FORBIDDEN_PARAMS = [
+  'workdir',
+  'backend',
+  'protocol',
+  'dangerouslySkipPermissions',
+  'toolProfile',
+  'stopCondition',
+  'runtimeLlmOverride',
+  'llmApiKey',
+  'llmApiKeyEnv',
+  'permissionMode',
+  'sandbox',
+  'agyMode',
+  'zcodeProtocol',
+];
 
 function normalizeStopCondition(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -237,7 +391,8 @@ function normalizeStopCondition(raw) {
     Number.isFinite(Number(raw.maxDurationMs)) && Number(raw.maxDurationMs) > 0
       ? Math.min(3_600_000, Math.floor(Number(raw.maxDurationMs)))
       : 0;
-  const stopRegex = typeof raw.stopRegex === 'string' ? raw.stopRegex.trim().slice(0, 200) : '';
+  const rawRegex = typeof raw.stopRegex === 'string' ? raw.stopRegex.trim() : '';
+  const stopRegex = rawRegex && !isUnsafeStopRegexPattern(rawRegex) ? rawRegex.slice(0, MAX_STOP_REGEX_LENGTH) : '';
   const autoApproveUi = raw.autoApproveUi !== false;
   return { maxTurns, stopRegex, maxDurationMs, autoApproveUi };
 }
@@ -251,12 +406,24 @@ function parseAfterSeq(req, urlObj) {
 }
 
 export function createPiRunnerServer(config, deps = {}) {
-  if (deps.allowTestKey !== true) {
+  if (config?.noAuth === true) {
+    console.warn('WARN: [pi-runner] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)');
+  } else if (deps.allowTestKey !== true) {
     const keyCheck = validateAdminKey(config?.adminKey);
     if (!keyCheck.ok) {
       throw new Error(keyCheck.error);
     }
+    if (config?.fnAdminKey) {
+      const fnKeyCheck = validateSecretKey(config.fnAdminKey, 'PI_FN_ADMIN_KEY');
+      if (!fnKeyCheck.ok) {
+        throw new Error(fnKeyCheck.error);
+      }
+    }
   }
+  const allowedWorkdirRoots =
+    Array.isArray(config?.allowedWorkdirRoots) && config.allowedWorkdirRoots.length > 0
+      ? config.allowedWorkdirRoots.map((r) => path.resolve(r))
+      : [path.resolve(config.workspacesDir)];
   const fetcher = deps.fetcher || fetch;
   const spawnSpecBuilder = deps.buildSpawnSpec || buildPiSpawnSpec;
   const backendManager = createBackendManager(config, {
@@ -445,7 +612,14 @@ export function createPiRunnerServer(config, deps = {}) {
     }
 
     const sessionDir = getSessionDir(room, nodeId);
-    const workspaceDir = opts.workdir ? path.resolve(opts.workdir) : getAdminWorkspaceDir(room, nodeId);
+    let workspaceDir = getAdminWorkspaceDir(room, nodeId);
+    if (opts.workdir) {
+      const checked = resolveAllowedWorkdir(opts.workdir, allowedWorkdirRoots);
+      if (!checked.ok) {
+        return { ok: false, status: checked.status, error: checked.error };
+      }
+      workspaceDir = checked.dir;
+    }
     const subscribers = session ? session.subscribers : new Set();
 
     const state = {
@@ -749,7 +923,7 @@ export function createPiRunnerServer(config, deps = {}) {
         config.corsOrigin
       );
     }
-    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies });
+    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies, trustXRealIp: config.trustXRealIp });
     const rate = publicRateCheck(`${clientIp}:${room}:${nodeId}`);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
@@ -1012,6 +1186,7 @@ export function createPiRunnerServer(config, deps = {}) {
         {
           ok: true,
           service: 'pi-runner',
+          no_auth: Boolean(config.noAuth),
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           terminalPtyBackend: getTerminalPtyBackend(),
           fnPools: fnEngine.stats(),
@@ -1177,66 +1352,77 @@ export function createPiRunnerServer(config, deps = {}) {
       );
     }
 
-    // ── High-Privilege Admin Mode (strict PI_ADMIN_KEY auth) ────────────
+    // ── High-Privilege Admin Mode (strict PI_ADMIN_KEY auth, or explicit PI_NO_AUTH) ──
     if (pathname.startsWith('/pi/admin/')) {
-      if (!config.adminKey) {
-        return sendJson(
-          res,
-          403,
-          { ok: false, error: 'PI_ADMIN_KEY is not configured on server (separated from AGENT_API_KEY)' },
-          config.corsOrigin
-        );
-      }
-      const adminIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies });
-      const lockState = adminAuthGuard.checkLocked(adminIp);
-      if (lockState.locked) {
-        res.setHeader('Retry-After', String(lockState.retryAfterSec));
-        return sendJson(
-          res,
-          429,
-          {
-            ok: false,
-            error: `Too many failed admin authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
-            retryAfterSec: lockState.retryAfterSec,
-          },
-          config.corsOrigin
-        );
-      }
-      const isFullAdmin = isAuthorizedAdmin(req, config.adminKey);
-      const isScopedFnTrigger =
-        !isFullAdmin &&
-        Boolean(config.fnTriggerKey) &&
-        isAuthorizedAdmin(req, config.fnTriggerKey);
-      if (!isFullAdmin && !isScopedFnTrigger) {
-        const failRes = adminAuthGuard.recordFailure(adminIp);
-        if (failRes.locked) {
-          res.setHeader('Retry-After', String(failRes.retryAfterSec));
+      let isFullAdmin = false;
+      let isScopedFnTrigger = false;
+      if (config.noAuth === true) {
+        isFullAdmin = true;
+      } else {
+        if (!config.adminKey) {
+          return sendJson(
+            res,
+            403,
+            { ok: false, error: 'PI_ADMIN_KEY is not configured on server (separated from PI_ATLAS_AGENT_API_KEY)' },
+            config.corsOrigin
+          );
+        }
+        const adminIp = getClientIp(req, {
+          trustProxyHops: config.trustProxyHops,
+          trustedProxies: config.trustedProxies,
+          trustXRealIp: config.trustXRealIp,
+        });
+        const lockState = adminAuthGuard.checkLocked(adminIp);
+        if (lockState.locked) {
+          res.setHeader('Retry-After', String(lockState.retryAfterSec));
           return sendJson(
             res,
             429,
             {
               ok: false,
-              error: `Too many failed admin authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
-              retryAfterSec: failRes.retryAfterSec,
+              error: `Too many failed admin authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
+              retryAfterSec: lockState.retryAfterSec,
             },
             config.corsOrigin
           );
         }
-        return sendJson(
-          res,
-          401,
-          {
-            ok: false,
-            error: 'Unauthorized: invalid or missing X-Pi-Admin-Key',
-            remainingAttempts: failRes.remainingAttempts,
-          },
-          config.corsOrigin
-        );
+        isFullAdmin = isAuthorizedAdmin(req, config.adminKey);
+        isScopedFnTrigger =
+          !isFullAdmin &&
+          Boolean(config.fnTriggerKey) &&
+          isAuthorizedAdmin(req, config.fnTriggerKey);
+        if (!isFullAdmin && !isScopedFnTrigger) {
+          const failRes = adminAuthGuard.recordFailure(adminIp);
+          if (failRes.locked) {
+            res.setHeader('Retry-After', String(failRes.retryAfterSec));
+            return sendJson(
+              res,
+              429,
+              {
+                ok: false,
+                error: `Too many failed admin authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
+                retryAfterSec: failRes.retryAfterSec,
+              },
+              config.corsOrigin
+            );
+          }
+          return sendJson(
+            res,
+            401,
+            {
+              ok: false,
+              error: 'Unauthorized: invalid or missing X-Pi-Admin-Key',
+              remainingAttempts: failRes.remainingAttempts,
+            },
+            config.corsOrigin
+          );
+        }
+        adminAuthGuard.recordSuccess(adminIp);
       }
-      adminAuthGuard.recordSuccess(adminIp);
 
-      // Scoped function-worker key (`PI_FN_PI_ADMIN_KEY`) may only trigger/observe sessions,
-      // never execute arbitrary shell commands, mutate workspace files, or alter backends.
+      // Scoped function-worker key (`PI_FN_TRIGGER_KEY`) may only trigger/observe existing sessions,
+      // never create new sessions, pass high-risk params, execute arbitrary shell commands,
+      // mutate workspace files, or alter backends.
       if (isScopedFnTrigger) {
         const allowedScoped =
           (method === 'GET' && pathname === '/pi/admin/sessions') ||
@@ -1246,7 +1432,7 @@ export function createPiRunnerServer(config, deps = {}) {
           return sendJson(
             res,
             403,
-            { ok: false, error: 'Forbidden: scoped PI_FN_PI_ADMIN_KEY is not permitted on this admin endpoint' },
+            { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY is not permitted on this admin endpoint' },
             config.corsOrigin
           );
         }
@@ -1259,7 +1445,7 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
-            version: '1.3.0',
+            version: '1.4.0',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -1274,7 +1460,7 @@ export function createPiRunnerServer(config, deps = {}) {
           200,
           {
             ok: true,
-            version: '1.3.0',
+            version: '1.4.0',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },
@@ -1345,11 +1531,18 @@ export function createPiRunnerServer(config, deps = {}) {
         const room = body.room ? sanitizeIdentifier(body.room, true) : '';
         const nodeId = body.nodeId ? sanitizeIdentifier(body.nodeId, false) : '';
         const sessionDir = room && nodeId ? getSessionDir(room, nodeId) : '';
-        const workspaceDir = body.workdir
-          ? path.resolve(String(body.workdir))
-          : room && nodeId
+        let workspaceDir;
+        if (body.workdir) {
+          const checkedWorkdir = resolveAllowedWorkdir(body.workdir, allowedWorkdirRoots);
+          if (!checkedWorkdir.ok) {
+            return sendJson(res, checkedWorkdir.status, { ok: false, error: checkedWorkdir.error }, config.corsOrigin);
+          }
+          workspaceDir = checkedWorkdir.dir;
+        } else {
+          workspaceDir = room && nodeId
             ? getAdminWorkspaceDir(room, nodeId)
             : path.join(config.workspacesDir, 'agy-oneshot');
+        }
         fs.mkdirSync(workspaceDir, { recursive: true });
 
         const targetBackend =
@@ -1537,6 +1730,14 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       if (method === 'GET' && action === 'stream') {
+        if (isScopedFnTrigger && !config.noAuth) {
+          const existing = adminSessions.get(key);
+          if (!existing || !existing.proc || existing.proc.closed) {
+            return sendJson(res, 403, { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY cannot create new sessions' }, config.corsOrigin);
+          }
+          const afterSeq = parseAfterSeq(req, urlObj);
+          return handleSseStream(req, res, existing.subscribers, existing.events, afterSeq);
+        }
         const resSession = getOrCreateAdminSession(room, nodeId, {
           backend: urlObj.searchParams.get('backend') || '',
           protocol: urlObj.searchParams.get('protocol') || '',
@@ -1629,6 +1830,12 @@ export function createPiRunnerServer(config, deps = {}) {
       }
 
       if (method === 'GET' && (action === 'messages' || action === 'stats' || action === 'tree' || action === 'models')) {
+        if (isScopedFnTrigger && !config.noAuth) {
+          const existing = adminSessions.get(key);
+          if (!existing || !existing.proc || existing.proc.closed) {
+            return sendJson(res, 403, { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY cannot create new sessions' }, config.corsOrigin);
+          }
+        }
         const resSession = getOrCreateAdminSession(room, nodeId);
         if (!resSession.ok) {
           return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
@@ -1659,11 +1866,16 @@ export function createPiRunnerServer(config, deps = {}) {
 
         if (action === 'mcp') {
           const existing = adminSessions.get(key);
-          const workspaceDir = body.workdir
-            ? path.resolve(String(body.workdir))
-            : existing
-              ? existing.workspaceDir
-              : getAdminWorkspaceDir(room, nodeId);
+          let workspaceDir;
+          if (body.workdir) {
+            const checkedWorkdir = resolveAllowedWorkdir(body.workdir, allowedWorkdirRoots);
+            if (!checkedWorkdir.ok) {
+              return sendJson(res, checkedWorkdir.status, { ok: false, error: checkedWorkdir.error }, config.corsOrigin);
+            }
+            workspaceDir = checkedWorkdir.dir;
+          } else {
+            workspaceDir = existing ? existing.workspaceDir : getAdminWorkspaceDir(room, nodeId);
+          }
           fs.mkdirSync(workspaceDir, { recursive: true });
 
           const enable = body.enable !== false;
@@ -1695,51 +1907,86 @@ export function createPiRunnerServer(config, deps = {}) {
           if (!rawMsg) {
             return sendJson(res, 400, { ok: false, error: 'Missing non-empty `message`' }, config.corsOrigin);
           }
+
+          let session;
+          let stopCondition;
+          if (isScopedFnTrigger && !config.noAuth) {
+            // PI-P0-1: Scoped PI_FN_TRIGGER_KEY must NEVER create new sessions or supply high-risk params
+            for (const forbiddenKey of SCOPED_TRIGGER_FORBIDDEN_PARAMS) {
+              if (body[forbiddenKey] !== undefined) {
+                return sendJson(
+                  res,
+                  403,
+                  { ok: false, error: `Forbidden: scoped PI_FN_TRIGGER_KEY cannot specify '${forbiddenKey}'` },
+                  config.corsOrigin
+                );
+              }
+            }
+            const existingSession = adminSessions.get(key);
+            if (!existingSession || !existingSession.proc || existingSession.proc.closed) {
+              return sendJson(
+                res,
+                403,
+                { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY cannot create new sessions; only existing active sessions may be prompted' },
+                config.corsOrigin
+              );
+            }
+            session = existingSession;
+            stopCondition = session.stopCondition;
+          } else {
+            if (typeof body.workdir === 'string' && body.workdir.trim()) {
+              const checkedWorkdir = resolveAllowedWorkdir(body.workdir, allowedWorkdirRoots);
+              if (!checkedWorkdir.ok) {
+                return sendJson(res, checkedWorkdir.status, { ok: false, error: checkedWorkdir.error }, config.corsOrigin);
+              }
+            }
+            stopCondition = normalizeStopCondition(body.stopCondition);
+            const runtimeLlmOverride =
+              typeof body.llmApiKey === 'string' && body.llmApiKey.trim()
+                ? {
+                    apiKey: body.llmApiKey.trim(),
+                    apiKeyEnv: typeof body.llmApiKeyEnv === 'string' ? body.llmApiKeyEnv : 'DEEPSEEK_API_KEY',
+                  }
+                : null;
+
+            const resSession = getOrCreateAdminSession(room, nodeId, {
+              backend: typeof body.backend === 'string' ? body.backend : '',
+              protocol: typeof body.protocol === 'string' ? body.protocol : '',
+              provider: typeof body.provider === 'string' ? body.provider : '',
+              model: typeof body.model === 'string' ? body.model : '',
+              effort: typeof body.effort === 'string' ? body.effort : '',
+              agent: typeof body.agent === 'string' ? body.agent : '',
+              agyMode: typeof body.agyMode === 'string' ? body.agyMode : '',
+              permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : '',
+              zcodeProtocol: typeof body.zcodeProtocol === 'string' ? body.zcodeProtocol : '',
+              dangerouslySkipPermissions: body.dangerouslySkipPermissions,
+              sandbox: body.sandbox,
+              printTimeout: typeof body.printTimeout === 'string' ? body.printTimeout : '',
+              workdir: typeof body.workdir === 'string' ? body.workdir : '',
+              toolProfile: typeof body.toolProfile === 'string' ? body.toolProfile : 'full',
+              stopCondition,
+              runtimeLlmOverride,
+            });
+            if (!resSession.ok) {
+              return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
+            }
+            session = resSession.session;
+            session.stopCondition = stopCondition;
+            session.stopRegexCompiled = compileStopRegex(stopCondition.stopRegex);
+            if (body.provider || body.model) {
+              setTraceModel(session.trace, { provider: body.provider, model: body.model });
+            }
+          }
+
           const refPrefix = buildReferenceContext(body.referenceSessions);
           const message = refPrefix ? `${refPrefix}${rawMsg}` : rawMsg;
 
-          const stopCondition = normalizeStopCondition(body.stopCondition);
-          const runtimeLlmOverride =
-            typeof body.llmApiKey === 'string' && body.llmApiKey.trim()
-              ? {
-                  apiKey: body.llmApiKey.trim(),
-                  apiKeyEnv: typeof body.llmApiKeyEnv === 'string' ? body.llmApiKeyEnv : 'DEEPSEEK_API_KEY',
-                }
-              : null;
-
-          const resSession = getOrCreateAdminSession(room, nodeId, {
-            backend: typeof body.backend === 'string' ? body.backend : '',
-            protocol: typeof body.protocol === 'string' ? body.protocol : '',
-            provider: typeof body.provider === 'string' ? body.provider : '',
-            model: typeof body.model === 'string' ? body.model : '',
-            effort: typeof body.effort === 'string' ? body.effort : '',
-            agent: typeof body.agent === 'string' ? body.agent : '',
-            agyMode: typeof body.agyMode === 'string' ? body.agyMode : '',
-            permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : '',
-            zcodeProtocol: typeof body.zcodeProtocol === 'string' ? body.zcodeProtocol : '',
-            dangerouslySkipPermissions: body.dangerouslySkipPermissions,
-            sandbox: body.sandbox,
-            printTimeout: typeof body.printTimeout === 'string' ? body.printTimeout : '',
-            workdir: typeof body.workdir === 'string' ? body.workdir : '',
-            toolProfile: typeof body.toolProfile === 'string' ? body.toolProfile : 'full',
-            stopCondition,
-            runtimeLlmOverride,
-          });
-          if (!resSession.ok) {
-            return sendJson(res, resSession.status, { ok: false, error: resSession.error }, config.corsOrigin);
-          }
-          const session = resSession.session;
-          session.stopCondition = stopCondition;
-          session.stopRegexCompiled = compileStopRegex(stopCondition.stopRegex);
           session.stopTriggered = false;
           session.lastStopReason = '';
           session.turnCount = 0;
           session.outputText = '';
           session.thinkingText = '';
           session.status = 'running';
-          if (body.provider || body.model) {
-            setTraceModel(session.trace, { provider: body.provider, model: body.model });
-          }
           recordPrompt(session.trace, { kind: 'prompt', message: rawMsg });
 
           clearSessionStopTimer(session);

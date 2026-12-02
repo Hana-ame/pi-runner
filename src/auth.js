@@ -95,6 +95,7 @@ export function getClientIp(req, opts = {}) {
     ? opts.trustProxyHops
     : 0;
   const trustedProxies = Array.isArray(opts.trustedProxies) ? opts.trustedProxies : [];
+  const trustXRealIp = opts.trustXRealIp === true;
 
   const rawSocketIp = req?.socket?.remoteAddress;
   const socketIp = typeof rawSocketIp === 'string' && rawSocketIp.trim()
@@ -105,11 +106,13 @@ export function getClientIp(req, opts = {}) {
   if (canTrustProxyHeaders) {
     const headers = req?.headers || {};
 
-    // 1. X-Real-IP is written by Nginx ($remote_addr) and cannot be forged
-    //    through a trusted proxy chain, unlike XFF which preserves client input.
-    const realIp = headers['x-real-ip'];
-    if (typeof realIp === 'string' && realIp.trim()) {
-      return normalizeIpCandidate(realIp.trim());
+    // Only trust X-Real-IP when explicitly enabled via PI_TRUST_X_REAL_IP=true;
+    // by default walk X-Forwarded-For from the right by trustProxyHops.
+    if (trustXRealIp) {
+      const realIp = headers['x-real-ip'];
+      if (typeof realIp === 'string' && realIp.trim()) {
+        return normalizeIpCandidate(realIp.trim());
+      }
     }
 
     const xff = headers['x-forwarded-for'];

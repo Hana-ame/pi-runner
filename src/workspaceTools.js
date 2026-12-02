@@ -218,7 +218,7 @@ export function writeWorkspaceFile(workspaceRoot, relPath, content, opts = {}) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
   }
 
-  const tmpPath = `${target}.pi-edit-${process.pid}-${Date.now()}.tmp`;
+  const tmpPath = `${target}.pi-edit-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, buf);
   fs.renameSync(tmpPath, target);
   const nextStat = fs.statSync(target);
@@ -274,6 +274,7 @@ function spawnBufferedAsync(cmd, args, { cwd, env, shell = false, timeoutMs = 30
         cwd,
         env,
         shell,
+        detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -399,8 +400,14 @@ export async function inspectWorkspaceGit(workspaceRoot, filePath = '') {
   }
 
   const diffArgs = ['diff'];
-  if (filePath && resolveSafeWorkspacePath(root, filePath)) {
-    diffArgs.push('--', filePath);
+  if (filePath) {
+    const safeTarget = resolveSafeWorkspacePath(root, filePath);
+    if (safeTarget && safeTarget !== root) {
+      const normalizedRel = path.relative(root, safeTarget).replace(/\\/g, '/');
+      if (normalizedRel && !normalizedRel.startsWith('..') && !path.isAbsolute(normalizedRel)) {
+        diffArgs.push('--', normalizedRel);
+      }
+    }
   }
 
   const [branchRes, statusRes, diffStatRes, diffRes, wtRes] = await Promise.all([
