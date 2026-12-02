@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { StrictLfJsonlDecoder, encodeJsonlFrame } from './jsonlFramer.js';
 import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
-import { extractToolFilePath } from './streamJsonBridge.js';
+import { extractToolFilePath } from './toolPathUtils.js';
 
 export const JSONRPC_STDIO_BACKENDS = new Set(['dsh', 'zcode']);
 

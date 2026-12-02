@@ -232,6 +232,11 @@ export function loadConfig(env = process.env) {
     dshProtocol: String(env.DSH_PROTOCOL || 'acp').trim().toLowerCase(),
     dshModel: String(env.DSH_MODEL || '').trim(),
     dshAutoApprove: parseBool(env.DSH_AUTO_APPROVE),
+    // Managed dsh plugin bridge (strict PI_DSH_* prefix, disabled by default)
+    dshBridgeEnabled: parseBool(env.PI_DSH_BRIDGE_ENABLED),
+    dshBin: String(env.PI_DSH_BIN || env.DSH_PATH || 'dsh').trim(),
+    dshHome: path.resolve(env.PI_DSH_HOME || path.join(dataDir, 'dsh')),
+    dshWebPort: parsePositiveInt(env.PI_DSH_WEB_PORT, 13080, 1024, 65535),
     // Claude Code CLI
     claudePath: String(env.CLAUDE_PATH || 'claude').trim(),
     claudeProtocol: String(env.CLAUDE_PROTOCOL || 'stream-json').trim().toLowerCase(),

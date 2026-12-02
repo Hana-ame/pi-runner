@@ -21,18 +21,8 @@ function resolveCliSpawn(binPath, args) {
   return resolveCrossPlatformSpawn(binPath, args);
 }
 
-export function extractToolFilePath(params) {
-  if (!params || typeof params !== 'object') return '';
-  const candidate =
-    params.path ??
-    params.file_path ??
-    params.filePath ??
-    params.TargetFile ??
-    params.target_file ??
-    params.filename ??
-    '';
-  return typeof candidate === 'string' ? candidate.trim() : '';
-}
+import { extractToolFilePath } from './toolPathUtils.js';
+export { extractToolFilePath };
 
 function getConvStateFile(backend) {
   if (backend === 'agy') return 'agy-conversation.json';

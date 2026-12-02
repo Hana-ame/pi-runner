@@ -660,3 +660,320 @@ test('PI_FN_EXEC_MODE rejects bwrap on Windows/macOS and supports runtime setExe
   assert.equal(linuxMgr.setExecMode('fork').execMode, 'fork');
   await linuxMgr.shutdown();
 });
+
+// ============================================================================
+// dshPluginBridge Security & Lifecycle Lock Tests (v13)
+// ============================================================================
+import http from 'node:http';
+import {
+  buildSanitizedDshEnv,
+  validateDshPluginName,
+  validateDshPluginSpec,
+} from '../src/dshPluginBridge.js';
+
+test('DSH BRIDGE: disabled by default (503) and never spawns child processes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dsh-off-'));
+  let spawned = 0;
+  const config = loadConfig({
+    PI_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'super-secret-admin-key-123456',
+    PI_DSH_BRIDGE_ENABLED: 'false',
+  });
+  const { server, closeAll } = createPiRunnerServer(config, {
+    dshSpawnImpl: () => {
+      spawned += 1;
+      throw new Error('must not spawn when disabled');
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${port}/dsh/plugins`, {
+      headers: { 'X-Pi-Admin-Key': config.adminKey },
+    });
+    assert.equal(r1.status, 503);
+    const r2 = await fetch(`http://127.0.0.1:${port}/pi/dsh/api/balance`, {
+      headers: { 'X-Pi-Admin-Key': config.adminKey },
+    });
+    assert.equal(r2.status, 503);
+    assert.equal(spawned, 0);
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DSH BRIDGE: validateDshPluginSpec / validateDshPluginName block command injection & traversal', () => {
+  assert.equal(validateDshPluginSpec('dsh-plugin-balance').ok, true);
+  assert.equal(validateDshPluginSpec('@scope/dsh-pet@1.2.3').ok, true);
+  assert.equal(validateDshPluginSpec('github:PC2005-cloud/dsh-pet#main').ok, true);
+
+  for (const bad of [
+    '',
+    '--profile=evil',
+    'foo; rm -rf /',
+    'foo && whoami',
+    '$(id)',
+    'foo`id`',
+    '../etc/passwd',
+    'pkg name with spaces',
+    'foo\nbar',
+  ]) {
+    assert.equal(validateDshPluginSpec(bad).ok, false, `Expected spec to be rejected: ${bad}`);
+  }
+
+  assert.equal(validateDshPluginName('dsh-plugin-balance').ok, true);
+  assert.equal(validateDshPluginName('@scope/dsh-plugin').ok, true);
+  for (const badName of ['-flag', '../x', 'a;b', 'a b', '']) {
+    assert.equal(validateDshPluginName(badName).ok, false, `Expected name to be rejected: ${badName}`);
+  }
+});
+
+test('DSH BRIDGE: buildSanitizedDshEnv strips PI_* secrets and all foreign container prefixes', () => {
+  const config = loadConfig({
+    PI_DATA_DIR: '/tmp/pi-dsh-env-test',
+    PI_ADMIN_KEY: 'super-secret-admin-key-123456',
+    PI_DSH_BRIDGE_ENABLED: 'true',
+    PI_DSH_WEB_PORT: '13999',
+  });
+  const env = buildSanitizedDshEnv(config, {
+    PATH: '/usr/bin',
+    PI_ADMIN_KEY: 'secret-admin',
+    PI_ATLAS_AGENT_API_KEY: 'secret-atlas',
+    PI_FN_ADMIN_KEY: 'secret-fn',
+    PI_LLM_OPENAI_API_KEY: 'sk-test-123',
+    ATLAS_SAVE_KEY: 'atlas-leak',
+    S3_SECRET_KEY: 's3-leak',
+    GITGW_ADMIN_KEY: 'gitgw-leak',
+    NGINX_INTERNAL: 'nginx-leak',
+    SANDBOX_TOKEN: 'sandbox-leak',
+  });
+
+  assert.equal(env.PATH, '/usr/bin');
+  assert.equal(env.DSH_HOME, config.dshHome);
+  assert.equal(env.DSH_WEB_HOST, '127.0.0.1');
+  assert.equal(env.DSH_WEB_PORT, '13999');
+  for (const forbidden of [
+    'PI_ADMIN_KEY',
+    'PI_ATLAS_AGENT_API_KEY',
+    'PI_FN_ADMIN_KEY',
+    'PI_LLM_OPENAI_API_KEY',
+    'ATLAS_SAVE_KEY',
+    'S3_SECRET_KEY',
+    'GITGW_ADMIN_KEY',
+    'NGINX_INTERNAL',
+    'SANDBOX_TOKEN',
+  ]) {
+    assert.equal(env[forbidden], undefined, `Secret/foreign key leaked: ${forbidden}`);
+  }
+});
+
+test('DSH BRIDGE: auth gate, argv-safe lifecycle APIs, cookie-stripped reverse proxy, and clean shutdown', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dsh-live-'));
+  const recordedCliCalls = [];
+  let mockChildKilled = false;
+
+  // Local mock dsh web server on 127.0.0.1 ephemeral port
+  let seenUpstreamHeaders = null;
+  let seenUpstreamPath = '';
+  const mockDshServer = http.createServer((req, res) => {
+    seenUpstreamHeaders = { ...req.headers };
+    seenUpstreamPath = req.url;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'dsh_sess=should_be_stripped' });
+    res.end(JSON.stringify({ ok: true, balance: 42.5, path: req.url }));
+  });
+  await new Promise((r) => mockDshServer.listen(0, '127.0.0.1', r));
+  const mockDshPort = mockDshServer.address().port;
+
+  const { EventEmitter } = await import('node:events');
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.pid = 999999;
+    child.exitCode = null;
+    child.killed = false;
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      mockChildKilled = true;
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('exit', 0);
+    };
+    return child;
+  };
+
+  const config = loadConfig({
+    PI_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'super-secret-admin-key-123456',
+    PI_DSH_BRIDGE_ENABLED: 'true',
+    PI_DSH_WEB_PORT: String(mockDshPort),
+  });
+
+  const { server, closeAll } = createPiRunnerServer(config, {
+    dshSpawnImpl: fakeSpawn,
+    dshRunCliImpl: async (args) => {
+      recordedCliCalls.push(args);
+      if (args.includes('list')) {
+        return { ok: true, code: 0, stdout: JSON.stringify([{ name: 'dsh-balance', enabled: true }]), stderr: '' };
+      }
+      return { ok: true, code: 0, stdout: 'ok', stderr: '' };
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  try {
+    // 1. Unauthenticated requests must be 401
+    const unauth1 = await fetch(`http://127.0.0.1:${port}/dsh/plugins`);
+    assert.equal(unauth1.status, 401);
+    const unauth2 = await fetch(`http://127.0.0.1:${port}/pi/dsh/api/balance`);
+    assert.equal(unauth2.status, 401);
+
+    const authHeaders = { 'X-Pi-Admin-Key': config.adminKey, 'Content-Type': 'application/json' };
+
+    // 2. Injection attempt rejected with 400
+    const badInstall = await fetch(`http://127.0.0.1:${port}/dsh/plugins/install`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ spec: 'dsh-pet; rm -rf /' }),
+    });
+    assert.equal(badInstall.status, 400);
+
+    // 3. Valid list, install, remove, restart
+    const listResp = await fetch(`http://127.0.0.1:${port}/pi/dsh/plugins`, { headers: authHeaders });
+    assert.equal(listResp.status, 200);
+    const listJson = await listResp.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.plugins[0].name, 'dsh-balance');
+
+    const instResp = await fetch(`http://127.0.0.1:${port}/dsh/plugins/install`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ spec: 'dsh-balance' }),
+    });
+    assert.equal(instResp.status, 200);
+    assert.deepEqual(recordedCliCalls.at(-1), ['plugin', '--profile', 'web', 'add', 'dsh-balance']);
+
+    const delResp = await fetch(`http://127.0.0.1:${port}/dsh/plugins/dsh-balance`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delResp.status, 200);
+    assert.deepEqual(recordedCliCalls.at(-1), ['plugin', '--profile', 'web', 'remove', 'dsh-balance']);
+
+    // 4. Reverse proxy via /pi/dsh/api/balance strips cookies & admin keys and rewrites Host
+    const proxyResp = await fetch(`http://127.0.0.1:${port}/pi/dsh/api/balance?currency=usd`, {
+      headers: {
+        'X-Pi-Admin-Key': config.adminKey,
+        Cookie: 'session=secret_browser_cookie',
+      },
+    });
+    assert.equal(proxyResp.status, 200);
+    assert.equal(proxyResp.headers.get('x-accel-buffering'), 'no');
+    assert.equal(proxyResp.headers.get('set-cookie'), null);
+    const proxyBody = await proxyResp.json();
+    assert.equal(proxyBody.balance, 42.5);
+    assert.equal(seenUpstreamPath, '/api/balance?currency=usd');
+    assert.equal(seenUpstreamHeaders.host, `127.0.0.1:${mockDshPort}`);
+    assert.equal(seenUpstreamHeaders.cookie, undefined);
+    assert.equal(seenUpstreamHeaders['x-pi-admin-key'], undefined);
+  } finally {
+    await closeAll();
+    mockDshServer.closeAllConnections?.();
+    await new Promise((r) => mockDshServer.close(() => r()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  assert.equal(mockChildKilled, true, 'dsh web child process must be killed on closeAll()');
+});
+
+
+test('DSH BRIDGE: waitForTcpReady cold start waits for delayed upstream and deduplicates concurrent spawns', async () => {
+  const { createDshPluginBridge } = await import('../src/dshPluginBridge.js');
+  const { EventEmitter } = await import('node:events');
+  const net = await import('node:net');
+
+  const probeSrv = net.createServer();
+  await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+  const targetPort = probeSrv.address().port;
+  await new Promise((r) => probeSrv.close(r));
+
+  let spawnCount = 0;
+  let delayedUpstream = null;
+
+  const mockSpawn = () => {
+    spawnCount += 1;
+    const fakeChild = new EventEmitter();
+    fakeChild.pid = 42420 + spawnCount;
+    fakeChild.exitCode = null;
+    fakeChild.killed = false;
+    fakeChild.stderr = new EventEmitter();
+    fakeChild.kill = () => {
+      fakeChild.killed = true;
+      fakeChild.exitCode = 0;
+      fakeChild.emit('exit', 0);
+    };
+    setTimeout(() => {
+      delayedUpstream = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      });
+      delayedUpstream.listen(targetPort, '127.0.0.1');
+    }, 120);
+    return fakeChild;
+  };
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dsh-ready-'));
+  const bridge = createDshPluginBridge(
+    {
+      dshBridgeEnabled: true,
+      dshBin: 'dsh',
+      dshHome: tmpHome,
+      dshWebPort: targetPort,
+      noAuth: true,
+      adminKey: '',
+      corsOrigin: '',
+    },
+    {
+      spawnImpl: mockSpawn,
+      readyTimeoutMs: 2500,
+      readyIntervalMs: 40,
+    }
+  );
+
+  const testServer = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url, 'http://127.0.0.1');
+    const handled = await bridge.handleRequest(req, res, urlObj);
+    if (!handled) {
+      res.writeHead(404);
+      res.end('not found');
+    }
+  });
+  await new Promise((r) => testServer.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${testServer.address().port}`;
+
+  try {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, (_, i) => fetch(`${baseUrl}/pi/dsh/api/ping?i=${i}`))
+    );
+    for (const r of responses) {
+      assert.equal(r.status, 200, 'cold-start request must wait for readiness instead of returning 502');
+      const body = await r.json();
+      assert.equal(body.ok, true);
+    }
+    assert.equal(spawnCount, 1, 'concurrent cold-start requests must share single-flight Promise and spawn only once');
+  } finally {
+    await bridge.shutdown();
+    await new Promise((r) => testServer.close(r));
+    if (delayedUpstream) await new Promise((r) => delayedUpstream.close(r));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('MODULAR ROUTES: adminRoutes.js and runRoutes.js are extracted cleanly from server.js', () => {
+  const srcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src');
+  assert.ok(fs.existsSync(path.join(srcDir, 'adminRoutes.js')), 'src/adminRoutes.js must exist');
+  assert.ok(fs.existsSync(path.join(srcDir, 'runRoutes.js')), 'src/runRoutes.js must exist');
+  const srv = fs.readFileSync(path.join(srcDir, 'server.js'), 'utf8');
+  assert.ok(srv.includes("from './adminRoutes.js'"), 'server.js must import adminRoutes.js');
+  assert.ok(srv.includes("from './runRoutes.js'"), 'server.js must import runRoutes.js');
+  assert.ok(srv.split('\n').length < 1600, `server.js should stay modular (< 1600 lines), got ${srv.split('\n').length}`);
+});
