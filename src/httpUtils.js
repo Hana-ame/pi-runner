@@ -111,6 +111,10 @@ export function readJsonBody(req, maxBytes) {
   });
 }
 
+// SSE 背压上限：拆分时 writeSseEvent 被搬到本文件，但常量留在了 server.js，
+// 导致这里引用到未定义标识符（运行期 ReferenceError）。常量随函数一起搬过来。
+export const MAX_SSE_BUFFER_BYTES = 512 * 1024; // 512 KB backpressure cap
+
 export function writeSseEvent(res, eventName, data, seqId = null) {
   if (res.writableEnded || res.destroyed) return false;
   if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BUFFER_BYTES) {
