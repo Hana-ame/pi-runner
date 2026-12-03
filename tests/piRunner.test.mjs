@@ -1737,3 +1737,29 @@ test('SECURITY & RELIABILITY: fail-closed key enforcement, P0-1/P0-2/P1/P2 harde
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('/internal/llm/* is retired with 410 Gone (no LLM credentials inside pi-runner)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-runner-llm-'));
+  const cfg = loadConfig({
+    PI_DATA_DIR: tmpDir,
+    PI_ADMIN_KEY: 'admin-secret-key',
+  });
+  const { server, closeAll } = createPiRunnerServer(cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    for (const p of ['/internal/llm', '/internal/llm/openai/v1/models', '/internal/llm/anthropic/v1/messages']) {
+      const res = await fetch(`${base}${p}`, { method: 'POST' });
+      assert.equal(res.status, 410, `${p} must be 410 Gone`);
+      const body = await res.json();
+      assert.equal(body.deprecated, true);
+      assert.match(body.error, /deprecated/);
+    }
+    // 退役拦截不能误伤健康检查
+    assert.equal((await fetch(`${base}/pi/health`)).status, 200);
+  } finally {
+    await closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

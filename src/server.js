@@ -1080,6 +1080,25 @@ export function createPiRunnerServer(config, deps = {}) {
     }
     const pathname = urlObj.pathname;
 
+    /**
+     * @deprecated `/internal/llm/*` proxy route is retired (410 Gone).
+     * pi-runner holds no LLM API credentials; HTTP callers pass llmApiKey per request,
+     * and Pi Agent uses credentials configured inside its own environment (~/.pi).
+     */
+    if (pathname === '/internal/llm' || pathname.startsWith('/internal/llm/')) {
+      return sendJson(
+        res,
+        410,
+        {
+          ok: false,
+          deprecated: true,
+          error:
+            '/internal/llm/* proxy is deprecated; pi-runner holds no LLM credentials (pass llmApiKey from client or configure inside Pi Agent)',
+        },
+        config.corsOrigin
+      );
+    }
+
     // ── Minimal Health endpoint (no host paths, versions, or synchronous probing) ──
     if (method === 'GET' && (pathname === '/pi/health' || pathname === '/health')) {
       return sendJson(
