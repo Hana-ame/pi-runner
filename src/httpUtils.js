@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 // src/httpUtils.js — HTTP/CORS/CSP/SSE helpers for pi-runner
 const MAX_TEXT_CHARS = 240_000;
+const MAX_SSE_BUFFER_BYTES = 512 * 1024;
 
 export function appendBounded(current, delta, maxChars = MAX_TEXT_CHARS) {
   const next = current + delta;
@@ -18,7 +20,17 @@ export function corsHeaders(corsOrigin) {
   return h;
 }
 
-export function buildUiCsp(frameAncestors, { monacoBaseUrl = '' } = {}) {
+export function generateCspNonce() {
+  return crypto.randomBytes(16).toString('base64');
+}
+
+export function applyCspNonce(html, nonce) {
+  const safeNonce = String(nonce || '').replace(/[^A-Za-z0-9+/=_-]/g, '');
+  if (!safeNonce) return String(html || '');
+  return String(html || '').replace(/<script\b(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${safeNonce}"$1>`);
+}
+
+export function buildUiCsp(frameAncestors, { monacoBaseUrl = '', nonce = '' } = {}) {
   let monacoOrigin = '';
   if (monacoBaseUrl) {
     try {
@@ -29,9 +41,11 @@ export function buildUiCsp(frameAncestors, { monacoBaseUrl = '' } = {}) {
   }
   const extraOrigin = monacoOrigin ? ` ${monacoOrigin}` : '';
   const workerDirective = monacoOrigin ? ` worker-src 'self' blob:${extraOrigin};` : '';
+  const safeNonce = String(nonce || '').replace(/[^A-Za-z0-9+/=_-]/g, '');
+  const scriptToken = safeNonce ? `'nonce-${safeNonce}'` : "'unsafe-inline'";
   return [
     "default-src 'self'",
-    `script-src 'self' 'unsafe-inline'${extraOrigin}`,
+    `script-src 'self' ${scriptToken}${extraOrigin}`,
     `style-src 'self' 'unsafe-inline'${extraOrigin}`,
     "img-src 'self' data:",
     `font-src 'self' data:${extraOrigin}`,
@@ -110,10 +124,6 @@ export function readJsonBody(req, maxBytes) {
     req.on('error', reject);
   });
 }
-
-// SSE 背压上限：拆分时 writeSseEvent 被搬到本文件，但常量留在了 server.js，
-// 导致这里引用到未定义标识符（运行期 ReferenceError）。常量随函数一起搬过来。
-export const MAX_SSE_BUFFER_BYTES = 512 * 1024; // 512 KB backpressure cap
 
 export function writeSseEvent(res, eventName, data, seqId = null) {
   if (res.writableEnded || res.destroyed) return false;

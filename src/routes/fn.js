@@ -283,6 +283,14 @@ export function createFnEngine(config, deps = {}) {
     maxJobs: config.fnMaxJobs,
   });
   const adminAuthGuard = deps.adminAuthGuard || createAuthFailureGuard();
+  const generateCspNonce =
+    typeof deps.generateCspNonce === 'function'
+      ? deps.generateCspNonce
+      : () => crypto.randomBytes(16).toString('base64');
+  const applyCspNonce =
+    typeof deps.applyCspNonce === 'function'
+      ? deps.applyCspNonce
+      : (html, nonce) => String(html || '').replace(/<script\b(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${nonce}"$1>`);
   const buildUiCsp =
     typeof deps.buildUiCsp === 'function'
       ? deps.buildUiCsp
@@ -534,12 +542,13 @@ export function createFnEngine(config, deps = {}) {
       method === 'GET' &&
       (subPath === '/manage' || subPath === '/manage/' || subPath === '/admin' || subPath === '/admin/')
     ) {
-      const html = renderManageHtml();
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderManageHtml(), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return true;

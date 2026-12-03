@@ -977,3 +977,104 @@ test('MODULAR ROUTES: adminRoutes.js and runRoutes.js are extracted cleanly from
   assert.ok(srv.includes("from './runRoutes.js'"), 'server.js must import runRoutes.js');
   assert.ok(srv.split('\n').length < 1600, `server.js should stay modular (< 1600 lines), got ${srv.split('\n').length}`);
 });
+
+test('v150-f10-csp-nonce: all UI HTML routes emit fresh per-request CSP nonce with zero unsafe-inline in script-src', async () => {
+  const { buildUiCsp, generateCspNonce, applyCspNonce } = await import('../src/httpUtils.js');
+  const n1 = generateCspNonce();
+  const n2 = generateCspNonce();
+  assert.notEqual(n1, n2);
+  assert.ok(n1.length >= 16);
+  const csp = buildUiCsp("'self'", { nonce: n1 });
+  assert.ok(csp.includes(`script-src 'self' 'nonce-${n1}'`));
+  assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false);
+  const stamped = applyCspNonce('<script>window.x=1</script><script src="/a.js"></script>', n1);
+  assert.equal(stamped, `<script nonce="${n1}">window.x=1</script><script nonce="${n1}" src="/a.js"></script>`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-v150-csp-'));
+  const cfg = loadConfig({
+    PI_PORT: '0',
+    PI_HOST: '127.0.0.1',
+    PI_ADMIN_KEY: 'secret-csp-key-v150-1234',
+    PI_DATA_DIR: tmpRoot,
+    PI_FN_DIR: path.join(tmpRoot, 'fn'),
+  });
+  const srv = createPiRunnerServer(cfg);
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const { port } = srv.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const uiPaths = [
+      '/pi/overview',
+      '/pi/room/demo-room',
+      '/pi/admin-ui',
+      '/pi/terminal/demo-room/node-1',
+      '/pi/editor/demo-room/node-1',
+      '/pi/session/demo-room/node-1',
+      '/fn/manage',
+    ];
+    for (const p of uiPaths) {
+      const rA = await fetch(`${baseUrl}${p}`);
+      const rB = await fetch(`${baseUrl}${p}`);
+      assert.equal(rA.status, 200, `${p} must return 200`);
+      const cspA = rA.headers.get('content-security-policy') || '';
+      const cspB = rB.headers.get('content-security-policy') || '';
+      const mA = cspA.match(/script-src 'self' 'nonce-([^']+)'/);
+      const mB = cspB.match(/script-src 'self' 'nonce-([^']+)'/);
+      assert.ok(mA && mA[1].length >= 16, `${p} must emit script-src nonce, got: ${cspA}`);
+      assert.ok(mB && mB[1].length >= 16, `${p} second request must emit nonce`);
+      assert.notEqual(mA[1], mB[1], `${p} nonce must rotate per request`);
+      assert.equal(/script-src[^;]*'unsafe-inline'/.test(cspA), false, `${p} script-src must not contain unsafe-inline`);
+      const htmlA = await rA.text();
+      assert.ok(htmlA.includes(`nonce="${mA[1]}"`), `${p} HTML must stamp matching nonce on script tags`);
+      assert.equal(/<script(?![^>]*\bnonce=)[^>]*>/i.test(htmlA), false, `${p} must have zero un-nonced <script> tags`);
+    }
+  } finally {
+    if (typeof srv.closeAll === 'function') await srv.closeAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v150-f11-workspace-exec-noauth-guard: POST /workspace/exec is blocked under PI_NO_AUTH=true unless PI_ALLOW_WORKSPACE_EXEC=true', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-v150-exec-'));
+  const prevAllow = process.env.PI_ALLOW_WORKSPACE_EXEC;
+  delete process.env.PI_ALLOW_WORKSPACE_EXEC;
+  const cfg = loadConfig({
+    PI_PORT: '0',
+    PI_HOST: '127.0.0.1',
+    PI_NO_AUTH: 'true',
+    PI_DATA_DIR: tmpRoot,
+    PI_FN_DIR: path.join(tmpRoot, 'fn'),
+  });
+  const srv = createPiRunnerServer(cfg);
+  await new Promise((r) => srv.server.listen(0, '127.0.0.1', r));
+  const { port } = srv.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const blocked = await fetch(`${baseUrl}/pi/admin/sessions/demo/n1/workspace/exec`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'echo hi' }),
+    });
+    assert.equal(blocked.status, 403);
+    const blockedBody = await blocked.json();
+    assert.match(blockedBody.error || '', /PI_ALLOW_WORKSPACE_EXEC/);
+
+    process.env.PI_ALLOW_WORKSPACE_EXEC = 'true';
+    const allowed = await fetch(`${baseUrl}/pi/admin/sessions/demo/n1/workspace/exec`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'echo ok-v150' }),
+    });
+    assert.equal(allowed.status, 200);
+    const allowedBody = await allowed.json();
+    assert.equal(allowedBody.ok, true);
+    assert.match(allowedBody.stdout || '', /ok-v150/);
+  } finally {
+    if (prevAllow === undefined) delete process.env.PI_ALLOW_WORKSPACE_EXEC;
+    else process.env.PI_ALLOW_WORKSPACE_EXEC = prevAllow;
+    if (typeof srv.closeAll === 'function') await srv.closeAll();
+    await new Promise((r) => srv.server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
