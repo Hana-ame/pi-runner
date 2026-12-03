@@ -5,9 +5,9 @@
  * Self-contained `/fn/*` router (only handles `/fn` and `/fn/*`):
  * - GET    /fn, /fn/health, /fn/stats     -> pool stats/health
  * - GET    /fn/manage, /fn/admin          -> developer console HTML UI (with optional trailing slash)
- * - GET    /fn/catalog                    -> read-only function catalog (exec/admin; public if fnExecKey unset)
- * - GET    /fn/jobs                       -> list async jobs (ADMIN ONLY + adminAuthGuard)
- * - GET    /fn/jobs/:id                   -> get async job status/result (exec/admin)
+ * - GET    /fn/catalog                    -> read-only function catalog (PI_FN_EXEC_KEY ONLY; fail-closed 403 if unset)
+ * - GET    /fn/jobs                       -> list async jobs (PI_FN_ADMIN_KEY ONLY; never falls back to PI_ADMIN_KEY)
+ * - GET    /fn/jobs/:id                   -> get async job status/result (PI_FN_EXEC_KEY ONLY; fail-closed 403 if unset)
  * - GET    /fn/manage/list                -> admin folder/file listing (ADMIN + adminAuthGuard)
  * - DELETE /fn/manage/:folder/:file       -> admin atomic delete + empty-dir cleanup + pool invalidation
  * - PUT    /fn/:folder/:file.{js,ts}      -> admin upload, compile, test in testPool, atomic rename
