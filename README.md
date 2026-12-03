@@ -27,7 +27,7 @@
 | `GET` / `PUT` / `POST` / `DELETE` | `/pi/admin/:room/:nodeId/{files,file,file/base,file/create,git,exec}` | **Admin** | `PI_ADMIN_KEY` | 工作区文件树、乐观锁读写（409）、Git 状态/Diff 与快捷命令 |
 | `POST` | `/pi/admin/:room/:nodeId/terminal-input` | **Admin** | `PI_ADMIN_KEY` | 向 `terminal` 透传会话写入原始 stdin 按键数据 |
 
-> 安全边界：`PI_ADMIN_KEY` 与 `AGENT_API_KEY` 严格分离（常量时间比对），并内置渐进式 IP 防爆破锁定（连续错误 4/5/6+ 次分别锁 60s / 300s / 900s）。
+> 安全边界：`PI_ADMIN_KEY` 与 `PI_ATLAS_AGENT_API_KEY`（及 `/fn/*` 专用的 `PI_FN_ADMIN_KEY`、`PI_FN_EXEC_KEY`）严格分离（常量时间比对，互不回退），并内置渐进式 IP 防爆破锁定（连续错误 4/5/6+ 次分别锁 60s / 300s / 900s）。
 
 ## 支持的 12 个 Coding Agent 后端
 
@@ -54,7 +54,7 @@
 
 ```bash
 cp .env.example .env
-# 编辑 .env，设置强随机 PI_ADMIN_KEY（勿与 AGENT_API_KEY 共用）
+# 编辑 .env，设置强随机 PI_ADMIN_KEY（勿与 PI_ATLAS_AGENT_API_KEY / PI_FN_ADMIN_KEY / PI_FN_EXEC_KEY 共用）
 
 npm test               # 运行纯 Node 单元测试与端到端集成测试
 npm run test:mutation  # 运行安全与配置不变量变异校验
@@ -73,6 +73,10 @@ npm start              # 默认监听 http://127.0.0.1:4000
 - `bwrap` 在 Windows / macOS 上会被拒绝启动（`PI_FN_EXEC_MODE="bwrap" is only supported on Linux`），请保持 `fork`。
 - `PI_FN_EXEC_MODE="bwrap"` 但宿主机找不到 `bwrap` 时同样拒绝启动，不会静默降级。
 - 运行期可通过管理员接口切换：`GET /fn/manage/exec-mode` 查询，`PUT /fn/manage/exec-mode` 带 `{"mode":"bwrap"}` 切换（`PI_FN_ADMIN_KEY`）。
+- `/fn/*` 鉴权严格分面且 **fail-closed**：
+  - **执行面**（`/fn/catalog`、`/fn/stats`、`/fn/jobs/:id`、`POST /fn/<folder>/<fn>`）：必须携带 `Authorization: Bearer <PI_FN_EXEC_KEY>`；未配置 `PI_FN_EXEC_KEY` 时一律返回 `403`（传入 `PI_ADMIN_KEY` 或 `PI_FN_ADMIN_KEY` 均返回 `401`）。
+  - **管理面**（`/fn/jobs`、`/fn/manage/list`、`/fn/manage/exec-mode`、函数源码上传/读取/删除）：必须携带 `Authorization: Bearer <PI_FN_ADMIN_KEY>`，严禁回退 `PI_ADMIN_KEY`，未配置返回 `403`。
+  - 仅 `GET /fn`、`GET /fn/health` 及 `/fn/manage` HTML 外壳允许匿名访问。
 - `/fn/*` worker 的 env 隔离按前缀执行：只保留 `PI_*` 白名单，`NGINX_` / `ATLAS_` / `S3_` / `GITGW_` / `SANDBOX_` 一律丢弃。
 
 ## Atlas Workshop 生态

@@ -175,10 +175,10 @@ export function renderManageHtml() {
     <section class="card">
       <div class="row">
         <div style="flex:1;min-width:220px;">
-          <input id="adminKey" type="password" placeholder="输入 PI_ADMIN_KEY（仅存当前页面内存，刷新即清空）" />
+          <input id="adminKey" type="password" placeholder="输入 PI_FN_ADMIN_KEY（仅存当前页面内存，刷新即清空）" />
         </div>
         <div style="width:200px;">
-          <input id="execKey" type="password" placeholder="可选 PI_FN_EXEC_KEY" />
+          <input id="execKey" type="password" placeholder="PI_FN_EXEC_KEY（在线执行必填）" />
         </div>
         <button id="connectBtn" type="button">连接并拉取列表</button>
         <button id="logoutBtn" type="button" class="sec">清除密钥</button>
