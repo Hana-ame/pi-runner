@@ -730,6 +730,14 @@ export function createAdminRouteHandler(deps) {
           return sendJson(res, 200, await inspectWorkspaceGit(workspaceDir, fileFilter), config.corsOrigin);
         }
         if (method === 'POST' && action === 'exec') {
+          if (config.noAuth && process.env.PI_ALLOW_WORKSPACE_EXEC !== 'true') {
+            return sendJson(
+              res,
+              403,
+              { ok: false, error: 'Workspace command execution is disabled when PI_NO_AUTH=true unless PI_ALLOW_WORKSPACE_EXEC=true is set' },
+              config.corsOrigin
+            );
+          }
           let body;
           try { body = await readJsonBody(req, config.maxBodyBytes); }
           catch (err) { return sendJson(res, err.status || 400, { ok: false, error: err.message }, config.corsOrigin); }

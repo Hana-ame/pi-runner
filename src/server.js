@@ -91,6 +91,8 @@ import {
   appendBounded,
   corsHeaders,
   buildUiCsp,
+  generateCspNonce,
+  applyCspNonce,
   parseHostHeaderHostname,
   sendJson,
   readJsonBody,
@@ -148,7 +150,7 @@ export function createPiRunnerServer(config, deps = {}) {
   }
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
   const adminAuthGuard = createAuthFailureGuard();
-  const fnEngine = createFnEngine(config, { adminAuthGuard, buildUiCsp });
+  const fnEngine = createFnEngine(config, { adminAuthGuard, buildUiCsp, generateCspNonce, applyCspNonce });
   const dshPluginBridge = createDshPluginBridge(config, { adminAuthGuard, spawnImpl: deps.dshSpawnImpl, runCliImpl: deps.dshRunCliImpl });
 
   fs.mkdirSync(config.sessionsDir, { recursive: true });
@@ -1124,12 +1126,13 @@ export function createPiRunnerServer(config, deps = {}) {
 
     // ── Session Overview & Multi-Lane Timeline Console (`/pi/overview`) ──
     if (method === 'GET' && (pathname === '/pi/overview' || pathname === '/pi/overview/' || pathname === '/pi/timeline' || pathname === '/pi/timeline/' || pathname === '/pi/traces')) {
-      const html = renderOverviewHtml({ standalonePreview: false });
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderOverviewHtml({ standalonePreview: false }), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return;
@@ -1142,12 +1145,13 @@ export function createPiRunnerServer(config, deps = {}) {
       if (!room) {
         return sendJson(res, 400, { ok: false, error: 'Invalid room' }, config.corsOrigin);
       }
-      const html = renderOverviewHtml({ standalonePreview: false, room });
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderOverviewHtml({ standalonePreview: false, room }), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return;
@@ -1155,12 +1159,13 @@ export function createPiRunnerServer(config, deps = {}) {
 
     // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
     if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
-      const html = renderAdminDashboardHtml();
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderAdminDashboardHtml(), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return;
@@ -1174,12 +1179,13 @@ export function createPiRunnerServer(config, deps = {}) {
       if (!room || !nodeId) {
         return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
       }
-      const html = renderTerminalHtml({ room, nodeId });
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderTerminalHtml({ room, nodeId }), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return;
@@ -1193,12 +1199,13 @@ export function createPiRunnerServer(config, deps = {}) {
       if (!room || !nodeId) {
         return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
       }
-      const html = renderStandaloneEditorHtml({ room, nodeId, monacoBaseUrl: config.monacoBaseUrl, vscodeRemoteHost: config.vscodeRemoteHost });
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderStandaloneEditorHtml({ room, nodeId, monacoBaseUrl: config.monacoBaseUrl, vscodeRemoteHost: config.vscodeRemoteHost }), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { monacoBaseUrl: config.monacoBaseUrl }),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { monacoBaseUrl: config.monacoBaseUrl, nonce }),
       });
       res.end(html);
       return;
@@ -1212,12 +1219,13 @@ export function createPiRunnerServer(config, deps = {}) {
       if (!room || !nodeId) {
         return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
       }
-      const html = renderSingleSessionHtml({ room, nodeId });
+      const nonce = generateCspNonce();
+      const html = applyCspNonce(renderSingleSessionHtml({ room, nodeId }), nonce);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors),
+        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
       });
       res.end(html);
       return;

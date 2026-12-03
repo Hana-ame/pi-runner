@@ -1,6 +1,6 @@
 // overview-app.js — State, auth, event bindings & polling for pi-runner overview
   (() => {
-    const BOOT = window.__PI_OVERVIEW_BOOT__ || {"standalonePreview":false,"room":"__PI_ROOM_RAW__"};
+    const BOOT = (window.__PI_BOOT__ || {"standalonePreview":false,"room":""});
     const KEY_STORAGES = ['atlas-pi-admin-key', 'pi_runner_admin_key'];
     const $ = (id) => document.getElementById(id);
 

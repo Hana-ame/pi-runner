@@ -357,6 +357,7 @@ export async function runWorkspaceCommand(workspaceRoot, command, timeoutMs = 30
   const root = resolveCanonicalRoot(workspaceRoot);
   fs.mkdirSync(root, { recursive: true });
   const clampedTimeout = Math.max(1000, Math.min(120_000, Number(timeoutMs) || 30_000));
+  const startedAt = Date.now();
   const res = await spawnBufferedAsync(cmdStr, [], {
     cwd: root,
     env: buildHostCliChildEnv(process.env, root),
@@ -364,6 +365,11 @@ export async function runWorkspaceCommand(workspaceRoot, command, timeoutMs = 30
     timeoutMs: clampedTimeout,
     maxBuffer: 2 * 1024 * 1024,
   });
+  const durationMs = Date.now() - startedAt;
+  const cmdSummary = cmdStr.replace(/\s+/g, ' ').slice(0, 80);
+  try {
+    process.stderr.write(`[pi-runner][audit] workspace_exec cwd=${root} exitCode=${res.status} durationMs=${durationMs} cmd=${JSON.stringify(cmdSummary)}\n`);
+  } catch { /* ignore */ }
   return {
     ok: !res.error && res.status === 0,
     exitCode: res.status,
