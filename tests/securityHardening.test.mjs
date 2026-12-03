@@ -5,6 +5,7 @@ import { resolveFnExecMode, SingleWorkerPool, FnWorkerPoolManager } from '../src
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { compileStopRegex, createPiRunnerServer, isUnsafeStopRegexPattern } from '../src/server.js';
@@ -975,7 +976,9 @@ test('DSH BRIDGE: waitForTcpReady cold start waits for delayed upstream and dedu
 });
 
 test('MODULAR ROUTES: adminRoutes.js and runRoutes.js are extracted cleanly from server.js', () => {
-  const srcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src');
+  // 用 fileURLToPath 而不是 URL.pathname：后者在 Windows 上是 "/C:/.../%20"，
+  // 拼出来是 C:\C:\...，本地必红而 Linux CI 一直绿。
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
   assert.ok(fs.existsSync(path.join(srcDir, 'adminRoutes.js')), 'src/adminRoutes.js must exist');
   assert.ok(fs.existsSync(path.join(srcDir, 'runRoutes.js')), 'src/runRoutes.js must exist');
   const srv = fs.readFileSync(path.join(srcDir, 'server.js'), 'utf8');
