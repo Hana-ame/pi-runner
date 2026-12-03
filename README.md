@@ -1,4 +1,4 @@
-# pi-runner — 12 大 Coding Agent CLI 统一网关与轻量 Harness（v1.5.0）
+# pi-runner — 12 大 Coding Agent CLI 统一网关与轻量 Harness（v1.5.1）
 
 **pi-runner** 是一个零外部依赖的纯 Node.js（ESM，`>=18.17.0`）桥接服务，将 **12 个主流终端 Coding Agent CLI** 统一到同一套 HTTP + SSE 会话网关，提供严格的访客/管理员双权限边界与 **5 个零构建独立 Web 前端**（含多泳道时间线总览 `/pi/overview`、Monaco 代码编辑器 `/pi/editor` 与 Web 终端 `/pi/terminal`），可独立运行或与 [**atlas-workshop**](https://github.com/Hana-ame/atlas-workshop) 协同构成完整的 Agent Harness。
 

@@ -545,6 +545,12 @@ test('PI-V6-LOCK: fnWorkerSandboxSpec enforces bwrap PID/IPC/UTS isolation & fnJ
   assert.ok(spec.args.includes('--unshare-ipc'));
   assert.ok(spec.args.includes('--unshare-uts'));
   assert.ok(spec.args.includes('--unshare-net'));
+  assert.equal(spec.args.includes('--bind'), false, 'fnBaseDir must be mounted read-only (--ro-bind), never writable (--bind)');
+  const fnDirRoIdx = spec.args.lastIndexOf('--ro-bind');
+  assert.ok(
+    fnDirRoIdx >= 0 && spec.args[fnDirRoIdx + 1] === '/tmp/fn-test',
+    'fnBaseDir must be mounted via --ro-bind'
+  );
 
   // UTF-8 safe truncation: Chinese 3-byte chars never produce U+FFFD
   const zh = '你好世界'.repeat(50);

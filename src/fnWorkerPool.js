@@ -153,7 +153,7 @@ export function buildFnWorkerSandboxSpec(
     ...(fs.existsSync('/etc/hosts') ? ['--ro-bind', '/etc/hosts', '/etc/hosts'] : []),
     ...(fs.existsSync('/etc/ssl') ? ['--ro-bind', '/etc/ssl', '/etc/ssl'] : []),
     '--ro-bind', WORKER_HOST_PATH, WORKER_HOST_PATH,
-    '--bind', resolvedBaseDir, resolvedBaseDir,
+    '--ro-bind', resolvedBaseDir, resolvedBaseDir,
     '--',
     process.execPath,
     `--max-old-space-size=${Math.max(16, Number(maxMemMb) || 64)}`,
