@@ -67,6 +67,42 @@ test('Audit P0/P1/P2: /fn/manage/exec-mode works, execAuthGuard isolated from ad
     assert.equal(modeJson.ok, true);
     assert.equal(modeJson.execMode, 'fork');
 
+    // P0 (GET): exec-mode 状态查询与切换共用同一条路由，GET 不能漏
+    const modeGet = await fetch(`${base}/fn/manage/exec-mode`, {
+      headers: { 'X-Pi-Admin-Key': 'fn-admin-secret-123456' },
+    });
+    assert.equal(modeGet.status, 200);
+    const modeGetJson = await modeGet.json();
+    assert.equal(modeGetJson.ok, true);
+    assert.equal(modeGetJson.execMode, 'fork');
+
+    // P0 (POST): POST 与 PUT 等价
+    const modePost = await fetch(`${base}/fn/manage/exec-mode`, {
+      method: 'POST',
+      headers: { 'X-Pi-Admin-Key': 'fn-admin-secret-123456', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'fork' }),
+    });
+    assert.equal(modePost.status, 200);
+    await modePost.text();
+
+    // 非法模式必须 400 fail-closed，而不是静默接受
+    const modeBad = await fetch(`${base}/fn/manage/exec-mode`, {
+      method: 'PUT',
+      headers: { 'X-Pi-Admin-Key': 'fn-admin-secret-123456', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chroot' }),
+    });
+    assert.equal(modeBad.status, 400);
+    await modeBad.text();
+
+    // 超长 body 必须 413（readRawBody 的上限是 4096 字节），而不是笼统的 400
+    const modeHuge = await fetch(`${base}/fn/manage/exec-mode`, {
+      method: 'PUT',
+      headers: { 'X-Pi-Admin-Key': 'fn-admin-secret-123456', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'fork', pad: 'x'.repeat(8192) }),
+    });
+    assert.equal(modeHuge.status, 413, `oversized body must yield 413, got ${modeHuge.status}`);
+    await modeHuge.text();
+
     // P1: 3 failed admin attempts + 1 valid exec attempt must NOT reset admin lockout
     for (let i = 0; i < 3; i++) {
       const r = await fetch(`${base}/fn/manage/list`, {
