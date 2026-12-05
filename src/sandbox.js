@@ -81,22 +81,25 @@ const ALLOWED_LLM_KEY_ENV_NAMES = new Set([
   'OPENROUTER_API_KEY',
 ]);
 
-let cachedBwrapAvailable = null;
+const cachedBwrapByPath = new Map();
 
 export function isBwrapAvailable(bwrapPath = 'bwrap') {
   if (IS_WINDOWS) return false;
-  if (cachedBwrapAvailable !== null) return cachedBwrapAvailable;
+  const key = String(bwrapPath || 'bwrap');
+  if (cachedBwrapByPath.has(key)) return cachedBwrapByPath.get(key);
+  let available = false;
   try {
-    const res = spawnSync(bwrapPath, ['--version'], {
+    const res = spawnSync(key, ['--version'], {
       stdio: 'ignore',
       timeout: 2000,
       env: buildHostCliChildEnv(process.env, os.tmpdir()),
     });
-    cachedBwrapAvailable = res.status === 0;
+    available = res.status === 0;
   } catch {
-    cachedBwrapAvailable = false;
+    available = false;
   }
-  return cachedBwrapAvailable;
+  cachedBwrapByPath.set(key, available);
+  return available;
 }
 
 /**

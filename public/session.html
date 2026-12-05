@@ -320,6 +320,15 @@
     $('llmKeyInput').addEventListener('input', (e) => sessionStorage.setItem(KEY_LLM, e.target.value));
     $('llmEnvSelect').addEventListener('change', (e) => sessionStorage.setItem(KEY_LLM_ENV, e.target.value));
 
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-action="copy-code"]') : null;
+      if (!btn) return;
+      const codeEl = btn.nextElementSibling;
+      if (codeEl && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(codeEl.textContent || '');
+      }
+    });
+
     $('themeBtn').onclick = () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       document.documentElement.dataset.theme = next;
@@ -356,7 +365,7 @@
       return parts.map((part) => {
         if (part.startsWith('```') && part.endsWith('```')) {
           const inner = part.slice(3, -3).replace(/^[^\n]*\n/, '');
-          return '<pre class="code-block"><button class="copy-code-btn" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextSibling.textContent)">复制</button><code>' + esc(inner) + '</code></pre>';
+          return '<pre class="code-block"><button class="copy-code-btn" type="button" data-action="copy-code">复制</button><code>' + esc(inner) + '</code></pre>';
         }
         let html = esc(part);
         html = html.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');

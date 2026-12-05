@@ -8,10 +8,10 @@ import crypto from 'node:crypto';
 
 export function timingSafeSecretEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false;
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length === 0 || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (provided.length === 0 || expected.length === 0) return false;
+  const ha = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 export function extractAdminKey(req) {
