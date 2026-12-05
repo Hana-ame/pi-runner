@@ -523,7 +523,10 @@ export function createFnEngine(config, deps = {}) {
           const raw = await readRawBody(req, 4096);
           body = JSON.parse(raw.toString('utf8') || '{}');
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: `Invalid JSON body: ${err?.message || err}` }, config.corsOrigin);
+          // readRawBody 超限时抛带 status=413 的错误；之前一律回 400，客户端
+          // 无法区分"JSON 写坏了"和"body 太大"，重试策略也就无从下手。
+          const status = err?.status === 413 ? 413 : 400;
+          sendJson(res, status, { ok: false, error: `Invalid JSON body: ${err?.message || err}` }, config.corsOrigin);
           return true;
         }
         try {
