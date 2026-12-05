@@ -283,6 +283,7 @@ export function createFnEngine(config, deps = {}) {
     maxJobs: config.fnMaxJobs,
   });
   const adminAuthGuard = deps.adminAuthGuard || createAuthFailureGuard();
+  const execAuthGuard = deps.execAuthGuard || createAuthFailureGuard();
   const generateCspNonce =
     typeof deps.generateCspNonce === 'function'
       ? deps.generateCspNonce
@@ -405,7 +406,7 @@ export function createFnEngine(config, deps = {}) {
       trustedProxies: config.trustedProxies,
       trustXRealIp: config.trustXRealIp,
     });
-    const lockState = adminAuthGuard.checkLocked(clientIp);
+    const lockState = execAuthGuard.checkLocked(clientIp);
     if (lockState.locked) {
       res.setHeader('Retry-After', String(lockState.retryAfterSec));
       sendJson(
@@ -420,7 +421,7 @@ export function createFnEngine(config, deps = {}) {
       return false;
     }
     if (!isExecAuthorized(req)) {
-      const failRes = adminAuthGuard.recordFailure(clientIp);
+      const failRes = execAuthGuard.recordFailure(clientIp);
       if (failRes.locked) {
         res.setHeader('Retry-After', String(failRes.retryAfterSec));
         sendJson(
@@ -445,7 +446,7 @@ export function createFnEngine(config, deps = {}) {
       );
       return false;
     }
-    adminAuthGuard.recordSuccess(clientIp);
+    execAuthGuard.recordSuccess(clientIp);
     return true;
   }
 
@@ -519,7 +520,7 @@ export function createFnEngine(config, deps = {}) {
       if (method === 'PUT' || method === 'POST') {
         let body;
         try {
-          const raw = await readBodyWithLimit(req, 4096);
+          const raw = await readRawBody(req, 4096);
           body = JSON.parse(raw.toString('utf8') || '{}');
         } catch (err) {
           sendJson(res, 400, { ok: false, error: `Invalid JSON body: ${err?.message || err}` }, config.corsOrigin);
