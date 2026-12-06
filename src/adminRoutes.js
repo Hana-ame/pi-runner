@@ -147,8 +147,7 @@ export function createAdminRouteHandler(deps) {
       if (isScopedFnTrigger) {
         const allowedScoped =
           (method === 'GET' && pathname === '/pi/admin/sessions') ||
-          /^\/pi\/admin\/sessions\/[^/]+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname) ||
-          /^\/pi\/admin\/[^/]+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname);
+          /^\/pi\/admin\/(?:sessions\/)?.+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname);
         if (!allowedScoped) {
           return sendJson(
             res,
@@ -166,7 +165,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.0',
+            version: '1.5.2',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -181,7 +180,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.0',
+            version: '1.5.2',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },

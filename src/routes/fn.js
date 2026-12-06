@@ -295,10 +295,10 @@ export function createFnEngine(config, deps = {}) {
   const buildUiCsp =
     typeof deps.buildUiCsp === 'function'
       ? deps.buildUiCsp
-      : (frameAncestors) =>
+      : (frameAncestors, { nonce = '' } = {}) =>
           [
             "default-src 'self'",
-            "script-src 'self' 'unsafe-inline'",
+            nonce ? `script-src 'self' 'nonce-${nonce}'` : "script-src 'self'",
             "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data:",
             "connect-src 'self'",

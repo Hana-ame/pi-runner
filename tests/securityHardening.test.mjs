@@ -119,6 +119,7 @@ test('ENV unification: PI_* prefix defaults, legacy env deprecation, and PI_LLM_
       PI_LLM_ANTHROPIC_API_KEY: 'sk-ant-mapped',
       PI_LLM_DEEPSEEK_API_KEY: 'sk-ds-mapped',
       PI_LLM_GEMINI_API_KEY: 'sk-gem-mapped',
+      PI_LLM_GOOGLE_API_KEY: 'sk-google-mapped',
       PI_LLM_OPENROUTER_API_KEY: 'sk-or-mapped',
       PI_ATLAS_AGENT_API_KEY: 'atlas-secret',
     },
@@ -128,6 +129,10 @@ test('ENV unification: PI_* prefix defaults, legacy env deprecation, and PI_LLM_
   assert.equal(cliEnv.ANTHROPIC_API_KEY, 'sk-ant-mapped');
   assert.equal(cliEnv.DEEPSEEK_API_KEY, 'sk-ds-mapped');
   assert.equal(cliEnv.GEMINI_API_KEY, 'sk-gem-mapped');
+  // AUDIT-LOCK: atlas-workshop/.env.example 与 compose 都声明了 PI_LLM_GOOGLE_API_KEY，
+  // 漏映射时配置静默失效（gemini CLI 与 google-genai 都认 GOOGLE_API_KEY）。
+  assert.equal(cliEnv.GOOGLE_API_KEY, 'sk-google-mapped');
+  assert.equal(cliEnv.PI_LLM_GOOGLE_API_KEY, undefined);
   assert.equal(cliEnv.OPENROUTER_API_KEY, 'sk-or-mapped');
   assert.equal(cliEnv.PI_LLM_OPENAI_API_KEY, undefined);
   assert.equal(cliEnv.PI_ATLAS_AGENT_API_KEY, undefined);
