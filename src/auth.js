@@ -128,11 +128,12 @@ export function getClientIp(req, opts = {}) {
 
     // 兼容尚未升级的 nginx：仅在 PI_TRUST_X_REAL_IP=true 时信任 X-Real-IP；
     // 默认仍然按 trustProxyHops 从右往左取 X-Forwarded-For。
+    // 两条回退分支都过 parseIpLiteral：X-Real-IP 与 XFF 同样是攻击者可达的字符串，
+    // 直接拿去做锁定 key 意味着 "garbage" 也能各自占一个桶 —— 轮换垃圾值就能
+    // 绕开管理员口令的渐进锁定。解析失败则落回 socketIp。
     if (trustXRealIp) {
-      const realIp = headers['x-real-ip'];
-      if (typeof realIp === 'string' && realIp.trim()) {
-        return normalizeIpCandidate(realIp.trim());
-      }
+      const fromRealIp = parseIpLiteral(headers['x-real-ip']);
+      if (fromRealIp) return fromRealIp;
     }
 
     const xff = headers['x-forwarded-for'];
@@ -140,7 +141,8 @@ export function getClientIp(req, opts = {}) {
       const parts = xff.split(',').map((p) => p.trim()).filter(Boolean);
       if (parts.length > 0) {
         const idx = Math.max(0, parts.length - trustProxyHops);
-        return normalizeIpCandidate(parts[idx]);
+        const hop = parseIpLiteral(parts[idx]);
+        if (hop) return hop;
       }
     }
   }

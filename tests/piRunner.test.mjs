@@ -781,6 +781,20 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
     'hops=2 must take the 2nd-from-right entry'
   );
 
+  // --- 回退分支同样必须是合法字面量：垃圾值不能各自成为一个锁定桶 ---
+  for (const bad of ['garbage', '203.0.113.7:443', 'evil.example.com']) {
+    assert.equal(
+      getClientIp(req({ 'x-forwarded-for': `1.1.1.1, ${bad}` }, '127.0.0.1'), LOCAL),
+      '127.0.0.1',
+      `non-IP XFF hop must not become a lockout key: ${bad}`
+    );
+    assert.equal(
+      getClientIp(req({ 'x-real-ip': bad }, '127.0.0.1'), { ...LOCAL, trustXRealIp: true }),
+      '127.0.0.1',
+      `non-IP X-Real-IP must not become a lockout key: ${bad}`
+    );
+  }
+
   // --- IPv4-mapped IPv6 must share a bucket with plain IPv4 ---
   assert.equal(
     getClientIp(req({}, '::ffff:1.2.3.4')),
