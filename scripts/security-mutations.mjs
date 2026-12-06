@@ -107,9 +107,21 @@ const MUTANTS = [
       '按 IPv6 部署时代理对端不再被信任，CF-Connecting-IP 与 XFF 整条被丢弃，' +
       '限流与锁定退化成「所有客户端共用一个桶」。',
     file: 'src/auth.js',
-    find: `  const bits = target.family === 4 ? 32 : 128;`,
+    // v1.5.6 起前缀校验移进 parseTrustedRule（校验与匹配同源），find 随之重校准。
+    find: `  const bits = addr.family === 4 ? 32 : 128;`,
     replace: `  const bits = 32;`,
     guardTest: 'trustedProxies 支持 IPv6 CIDR',
+  },
+  {
+    id: 'whitelist-audit-silenced',
+    security: '白名单写错在启动时点名',
+    description:
+      '让非法条目仍然被识别、但不再产生任何警告 —— 运行期静默的老问题原样回来：' +
+      '写明明白白的 localhost / 10.0.0.0/64，启动日志里一个字都没有。',
+    file: 'src/server.js',
+    find: `  for (const bad of proxyAudit.invalid) {`,
+    replace: `  for (const bad of []) {`,
+    guardTest: '白名单写错在启动期',
   },
 ];
 

@@ -124,16 +124,17 @@ function parseTrustedRule(raw) {
   if (!text) return { ok: false, reason: '空条目' };
   const slash = text.indexOf('/');
   const netText = slash === -1 ? text : text.slice(0, slash);
-  const net = parseIpAddress(netText);
-  if (!net) {
+  // 变量名不用 `net`：本文件顶部 import 了 node:net，同名会遮蔽模块
+  const addr = parseIpAddress(netText);
+  if (!addr) {
     return { ok: false, reason: `「${netText}」不是 IP 字面量（要 1.2.3.4 或 2001:db8::1 这种裸地址，不要写域名）` };
   }
-  const bits = net.family === 4 ? 32 : 128;
-  const value = net.family === 4 ? net.v4 : net.v6;
-  const mappedHint = net.family === 4 && netText.toLowerCase().includes('::ffff:')
+  const bits = addr.family === 4 ? 32 : 128;
+  const value = addr.family === 4 ? addr.v4 : addr.v6;
+  const mappedHint = addr.family === 4 && netText.toLowerCase().includes('::ffff:')
     ? '；IPv4-mapped 请写成点分形式，例如 127.0.0.1/32'
     : '';
-  if (slash === -1) return { ok: true, rule: { family: net.family, net: value, bits, prefix: bits } };
+  if (slash === -1) return { ok: true, rule: { family: addr.family, net: value, bits, prefix: bits } };
   const prefixText = text.slice(slash + 1);
   if (!/^\d{1,3}$/.test(prefixText)) {
     return { ok: false, reason: `前缀「${prefixText}」不是 0–${bits} 的十进制整数${mappedHint}` };
@@ -142,10 +143,10 @@ function parseTrustedRule(raw) {
   if (prefix > bits) {
     return {
       ok: false,
-      reason: `${netText} 是 IPv${net.family}，前缀最长 /${bits}，写 /${prefix} 会让这条规则永不命中${mappedHint}`,
+      reason: `${netText} 是 IPv${addr.family}，前缀最长 /${bits}，写 /${prefix} 会让这条规则永不命中${mappedHint}`,
     };
   }
-  return { ok: true, rule: { family: net.family, net: value, bits, prefix } };
+  return { ok: true, rule: { family: addr.family, net: value, bits, prefix } };
 }
 
 /**
