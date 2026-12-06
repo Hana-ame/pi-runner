@@ -47,9 +47,23 @@ const MUTANTS = [
     file: 'src/auth.js',
     // X-Real-IP 现在收在 PI_TRUST_X_REAL_IP 开关后面，旧的 find 片段（直读
     // x-real-ip 的那段）已不复存在。改为直接攻击「从右往左走 hops」这一步。
+    // v1.5.4 起最右一跳改走 parseIpLiteral，find 随之重校准。
     find: `        const idx = Math.max(0, parts.length - trustProxyHops);
-        return normalizeIpCandidate(parts[idx]);`,
-    replace: `        return normalizeIpCandidate(parts[0]);`,
+        const hop = parseIpLiteral(parts[idx]);`,
+    replace: `        return parseIpLiteral(parts[0]) ?? socketIp;`,
+    guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
+  },
+  {
+    id: 'xff-hop-literal-validation',
+    security: '回退分支的字面量校验（垃圾值不得成为锁定 key）',
+    description:
+      '让 XFF 最右一跳退回 normalizeIpCandidate —— 它只去空白/分隔符/剥 ::ffff:，' +
+      '不判断是不是 IP。于是 "abc"、"1.2.3.4:5678" 各自成为一个锁定桶，' +
+      '攻击者轮换垃圾值就等于轮换桶，管理员口令的 60/300/900 渐进锁定失效。',
+    file: 'src/auth.js',
+    find: `        const hop = parseIpLiteral(parts[idx]);
+        if (hop) return hop;`,
+    replace: `        return normalizeIpCandidate(parts[idx]);`,
     guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
   },
   {
