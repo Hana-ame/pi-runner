@@ -821,6 +821,44 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
   );
 });
 
+test('SECURITY: trustedProxies 支持 IPv6 CIDR，按 128 位前缀而非 32 位截断', async () => {
+  const { getClientIp } = await import('../src/auth.js');
+  const req = (socketIp) => ({ headers: { 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, socket: { remoteAddress: socketIp } });
+  const proxies = (list) => ({ trustProxyHops: 1, trustedProxies: list });
+
+  // /64 是容器与主机最常见的一档。旧的 `prefix > 32 → false` 让 IPv6 白名单永远不命中，
+  // 于是一旦按 IPv6 部署，代理对端就不再被信任，转发头整条被丢弃。
+  assert.equal(
+    getClientIp(req('2001:db8:1:2::5'), proxies(['2001:db8:1:2::/64'])),
+    '203.0.113.7',
+    'peer inside the allowlisted /64 must be trusted'
+  );
+  assert.equal(
+    getClientIp(req('2001:db8:1:3::5'), proxies(['2001:db8:1:2::/64'])),
+    '2001:db8:1:3::5',
+    'peer outside the allowlisted /64 must fall back to the socket IP'
+  );
+  // 压缩与非压缩写法等价
+  assert.equal(
+    getClientIp(req('2001:0db8:0000:0000:0000:0000:0000:0005'), proxies(['2001:db8::/32'])),
+    '203.0.113.7'
+  );
+  // 非 8 对齐的前缀（ULA /7）
+  assert.equal(getClientIp(req('fd12:3456::1'), proxies(['fc00::/7'])), '203.0.113.7');
+  assert.equal(getClientIp(req('fec0::1'), proxies(['fc00::/7'])), 'fec0::1');
+  // 地址族不相通：任何一侧的「全零前缀」都不能跨族放行
+  assert.equal(getClientIp(req('2001:db8::1'), proxies(['0.0.0.0/0'])), '2001:db8::1');
+  assert.equal(getClientIp(req('10.0.0.5'), proxies(['::/0'])), '10.0.0.5');
+  // 跨族前缀与越界前缀按非法配置丢弃
+  assert.equal(getClientIp(req('10.0.0.5'), proxies(['10.0.0.0/64'])), '10.0.0.5');
+  assert.equal(getClientIp(req('2001:db8::1'), proxies(['2001:db8::/129'])), '2001:db8::1');
+  // IPv4-mapped 的十六进制形态必须折叠回 IPv4，否则 ::ffff:ac12:5 与 172.18.0.5 各有各的规则
+  assert.equal(getClientIp(req('::ffff:ac12:5'), proxies(['172.16.0.0/12'])), '203.0.113.7');
+  assert.equal(getClientIp(req('::ffff:172.18.0.5'), proxies(['172.16.0.0/12'])), '203.0.113.7');
+  // 身份：这不是「环回隐式可信」，白名单里没有的环回仍然不放水
+  assert.equal(getClientIp(req('::1'), proxies(['fd00::/8'])), '::1');
+});
+
 
 test('SECURITY: workspace path resolution must reject symlink escapes', async () => {
   const { resolveSafeWorkspacePath } = await import('../src/workspaceTools.js');
