@@ -165,7 +165,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.2',
+            version: '1.5.3',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -180,7 +180,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.2',
+            version: '1.5.3',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },

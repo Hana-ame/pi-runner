@@ -726,35 +726,57 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
     'trustProxyHops=0 must ignore X-Real-IP and XFF even from loopback'
   );
 
-  // --- Trusted proxy (loopback or allowlisted) + trustProxyHops > 0 ---
+  // --- 环回默认不再可信：本机进程同样能伪造转发头 ---
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    '127.0.0.1',
+    'loopback peer must not be trusted without an explicit allowlist entry'
+  );
+
+  // --- Trusted proxy（必须显式列进 trustedProxies）+ trustProxyHops > 0 ---
+  const LOCAL = { trustProxyHops: 1, trustedProxies: ['127.0.0.1'] };
   // By default (trustXRealIp: false), X-Real-IP is NOT trusted blindly; XFF right-to-left is used.
   assert.equal(
-    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), LOCAL),
     '127.0.0.1',
     'X-Real-IP must be ignored by default unless trustXRealIp is explicitly enabled'
   );
   assert.equal(
-    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1, trustXRealIp: true }),
+    getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '127.0.0.1'), { ...LOCAL, trustXRealIp: true }),
     '203.0.113.7',
-    'X-Real-IP must be trusted from loopback proxy when trustXRealIp=true and trustProxyHops > 0'
+    'X-Real-IP must be trusted from an allowlisted proxy when trustXRealIp=true and trustProxyHops > 0'
   );
   assert.equal(
     getClientIp(req({ 'x-real-ip': '203.0.113.7' }, '10.0.0.5'), { trustProxyHops: 1, trustedProxies: ['10.0.0.5'], trustXRealIp: true }),
     '203.0.113.7',
     'X-Real-IP must be trusted from explicitly allowlisted proxy IP when trustXRealIp=true'
   );
+  // CF-Connecting-IP 是权威单值头，优先于 XFF / X-Real-IP
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '198.51.100.1' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    getClientIp(
+      req({ 'cf-connecting-ip': '203.0.113.9', 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '198.51.100.1' }, '127.0.0.1'),
+      LOCAL
+    ),
+    '203.0.113.9',
+    'CF-Connecting-IP must win over XFF and X-Real-IP'
+  );
+  assert.equal(
+    getClientIp(req({ 'cf-connecting-ip': 'evil.example.com', 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), LOCAL),
+    '203.0.113.7',
+    'non-IP CF-Connecting-IP must be ignored'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '198.51.100.1' }, '127.0.0.1'), LOCAL),
     '203.0.113.7',
     'forged XFF leftmost entry and untrusted X-Real-IP must not beat rightmost XFF hop'
   );
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), { trustProxyHops: 1 }),
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '127.0.0.1'), LOCAL),
     '203.0.113.7',
     'hops=1 must take the rightmost entry'
   );
   assert.equal(
-    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 198.51.100.9' }, '127.0.0.1'), { trustProxyHops: 2 }),
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7, 198.51.100.9' }, '127.0.0.1'), { ...LOCAL, trustProxyHops: 2 }),
     '203.0.113.7',
     'hops=2 must take the 2nd-from-right entry'
   );
@@ -772,7 +794,7 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
   for (let i = 1; i <= 10; i += 1) {
     const ip = getClientIp(
       req({ 'x-forwarded-for': `1.1.1.${i}, 203.0.113.7`, 'x-real-ip': '203.0.113.7' }, '127.0.0.1'),
-      { trustProxyHops: 1 }
+      LOCAL
     );
     const state = guard.checkLocked(ip);
     if (!state.locked) guard.recordFailure(ip);

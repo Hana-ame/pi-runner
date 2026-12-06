@@ -442,13 +442,21 @@ test('PI-P0-4: bwrapArgs includes --unshare-ipc, --unshare-uts, and optional --u
 });
 
 test('P1 fixes: X-Real-IP opt-in, compileStopRegex ReDoS rejection, and workspaceTools temp collision + git diff', async () => {
-  // 1) X-Real-IP ignored unless trustXRealIp: true
+  // 1) X-Real-IP ignored unless trustXRealIp: true（对端必须显式列进白名单，环回不再默认可信）
   const req = {
     socket: { remoteAddress: '127.0.0.1' },
     headers: { 'x-real-ip': '198.51.100.77', 'x-forwarded-for': '1.2.3.4, 203.0.113.88' },
   };
-  assert.equal(getClientIp(req, { trustProxyHops: 1 }), '203.0.113.88');
-  assert.equal(getClientIp(req, { trustProxyHops: 1, trustXRealIp: true }), '198.51.100.77');
+  const trustedLocal = { trustProxyHops: 1, trustedProxies: ['127.0.0.1'] };
+  assert.equal(getClientIp(req, trustedLocal), '203.0.113.88');
+  assert.equal(getClientIp(req, { ...trustedLocal, trustXRealIp: true }), '198.51.100.77');
+  // 环回未列入白名单时，转发头全部忽略
+  assert.equal(getClientIp(req, { trustProxyHops: 1 }), '127.0.0.1');
+  // CF-Connecting-IP 优先于两者
+  assert.equal(
+    getClientIp({ ...req, headers: { ...req.headers, 'cf-connecting-ip': '198.51.100.99' } }, trustedLocal),
+    '198.51.100.99'
+  );
 
   // 2) compileStopRegex rejects ReDoS patterns & overlong patterns, accepts safe patterns
   for (const evil of ['(a+)+$', '([a-zA-Z]+)*', '(a|aa)+', '(.*a){2,}', '(foo)\\1+', 'a'.repeat(101)]) {

@@ -5,6 +5,7 @@
  */
 
 import crypto from 'node:crypto';
+import net from 'node:net';
 
 export function timingSafeSecretEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false;
@@ -66,7 +67,7 @@ function ipMatchesCidr(ip, rule) {
 
 function isTrustedProxyPeer(socketIp, trustedProxies = []) {
   if (!socketIp || socketIp === 'unknown') return false;
-  if (isLoopbackIp(socketIp)) return true;
+  // 环回不再隐式可信：本机进程与远端攻击者的能力相同，都必须靠白名单显式授权。
   if (Array.isArray(trustedProxies) && trustedProxies.length > 0) {
     for (const p of trustedProxies) {
       if (typeof p === 'string' && ipMatchesCidr(socketIp, p.trim())) return true;
@@ -76,13 +77,27 @@ function isTrustedProxyPeer(socketIp, trustedProxies = []) {
 }
 
 /**
+ * 严格解析一个 IP 字面量。
+ * 头里的值来自网络，可能是域名、带端口、逗号拼接的多值，只接受 net.isIP 认可的裸地址；
+ * 非法值返回 null，调用方退回 socket IP，避免垃圾字符串污染限流 key。
+ */
+function parseIpLiteral(value) {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 64) return null;
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (net.isIP(bare) === 0) return null;
+  return normalizeIpCandidate(bare);
+}
+
+/**
  * Resolve the trustworthy client IP for rate limiting and progressive lockout.
  *
  * SECURITY (X-Real-IP / X-Forwarded-For spoofing):
  * Forwarding headers (`X-Real-IP`, `X-Forwarded-For`) are ONLY trusted when BOTH:
  *   1. `trustProxyHops > 0`, AND
- *   2. `req.socket.remoteAddress` is a trusted proxy peer (loopback or explicitly listed
- *      in `trustedProxies`).
+ *   2. `req.socket.remoteAddress` is a trusted proxy peer (explicitly listed in
+ *      `trustedProxies` — loopback is NOT implicitly trusted).
  * Otherwise, we always return the direct socket peer address so direct clients cannot
  * spoof `X-Real-IP` or `X-Forwarded-For` to bypass IP lockouts or rate limits.
  *
@@ -106,8 +121,13 @@ export function getClientIp(req, opts = {}) {
   if (canTrustProxyHeaders) {
     const headers = req?.headers || {};
 
-    // Only trust X-Real-IP when explicitly enabled via PI_TRUST_X_REAL_IP=true;
-    // by default walk X-Forwarded-For from the right by trustProxyHops.
+    // 唯一权威来源：nginx 用 `$remote_addr` 覆写的单值头（Cloudflare 的标准头名）。
+    // 单值头没有 XFF "第几跳" 的歧义，也不需要按 hops 数索引。
+    const fromCfHeader = parseIpLiteral(headers['cf-connecting-ip']);
+    if (fromCfHeader) return fromCfHeader;
+
+    // 兼容尚未升级的 nginx：仅在 PI_TRUST_X_REAL_IP=true 时信任 X-Real-IP；
+    // 默认仍然按 trustProxyHops 从右往左取 X-Forwarded-For。
     if (trustXRealIp) {
       const realIp = headers['x-real-ip'];
       if (typeof realIp === 'string' && realIp.trim()) {
