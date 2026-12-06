@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { validateAdminKey, validateSecretKey } from './config.js';
-import { createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
+import { auditTrustedProxies, createAuthFailureGuard, createRateLimiter, getClientIp, isAuthorizedAdmin, sanitizeIdentifier } from './auth.js';
 import { fetchAuthoritativeNodePolicy, validateAndBuildPublicPrompt } from './atlasPolicy.js';
 import {
   buildHostCliChildEnv,
@@ -125,6 +125,27 @@ export function createPiRunnerServer(config, deps = {}) {
         throw new Error(fnKeyCheck.error);
       }
     }
+  }
+  // 白名单写错在运行期是静默的：`ipMatchesCidr` 返回 false，对端一律按不可信处理，
+  // 转发头整条被丢弃。只能靠启动时说，否则「写了 nginx 地址却不生效」得翻限流日志才发现。
+  const proxyAudit = auditTrustedProxies(config?.trustedProxies);
+  for (const bad of proxyAudit.invalid) {
+    console.warn(`WARN: [pi-runner] PI_TRUSTED_PROXIES 条目「${bad.rule}」不会生效：${bad.reason}`);
+  }
+  for (const wide of proxyAudit.open) {
+    console.warn(
+      `WARN: [pi-runner] PI_TRUSTED_PROXIES 条目「${wide}」匹配所有对端：任何客户端都能伪造 ` +
+        'CF-Connecting-IP 自选限流 key，口令渐进锁定同时失效。仅调试时这样配。'
+    );
+  }
+  if (Number(config?.trustProxyHops) > 0 && proxyAudit.valid.length === 0) {
+    const why = proxyAudit.invalid.length > 0
+      ? `里 ${proxyAudit.invalid.length} 条条目全部非法（见上）`
+      : '为空';
+    console.warn(
+      `WARN: [pi-runner] PI_TRUST_PROXY_HOPS=${config.trustProxyHops} 但 PI_TRUSTED_PROXIES ${why}：` +
+        '没有对端被授权，所有客户端塌缩为代理 IP 这一个限流 key。'
+    );
   }
   const allowedWorkdirRoots =
     Array.isArray(config?.allowedWorkdirRoots) && config.allowedWorkdirRoots.length > 0

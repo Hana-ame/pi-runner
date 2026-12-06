@@ -113,37 +113,90 @@ function parseIpAddress(raw) {
 }
 
 /**
+ * 解析一条白名单规则（单 IP 或 CIDR）。
+ *
+ * **校验与匹配共用这一个解析器**：如果校验另写一套，就会出现「启动时说过得去、
+ * 运行时永远不命中」的规则 —— `1.2.3.4/64`、`fd00::/129` 这类笔误的实际后果就是
+ * 如此，而且运行期完全静默。
+ */
+function parseTrustedRule(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: false, reason: '空条目' };
+  const slash = text.indexOf('/');
+  const netText = slash === -1 ? text : text.slice(0, slash);
+  const net = parseIpAddress(netText);
+  if (!net) {
+    return { ok: false, reason: `「${netText}」不是 IP 字面量（要 1.2.3.4 或 2001:db8::1 这种裸地址，不要写域名）` };
+  }
+  const bits = net.family === 4 ? 32 : 128;
+  const value = net.family === 4 ? net.v4 : net.v6;
+  const mappedHint = net.family === 4 && netText.toLowerCase().includes('::ffff:')
+    ? '；IPv4-mapped 请写成点分形式，例如 127.0.0.1/32'
+    : '';
+  if (slash === -1) return { ok: true, rule: { family: net.family, net: value, bits, prefix: bits } };
+  const prefixText = text.slice(slash + 1);
+  if (!/^\d{1,3}$/.test(prefixText)) {
+    return { ok: false, reason: `前缀「${prefixText}」不是 0–${bits} 的十进制整数${mappedHint}` };
+  }
+  const prefix = Number(prefixText);
+  if (prefix > bits) {
+    return {
+      ok: false,
+      reason: `${netText} 是 IPv${net.family}，前缀最长 /${bits}，写 /${prefix} 会让这条规则永不命中${mappedHint}`,
+    };
+  }
+  return { ok: true, rule: { family: net.family, net: value, bits, prefix } };
+}
+
+/**
+ * 启动期白名单审计。
+ *
+ * 三种「写了但不生效 / 生效过头」的情况必须在启动时说：
+ *  1. 语法非法（`localhost`、`1.2.3.4/64`、`fd00::/129`）—— 运行期只会静默跳过；
+ *  2. 全部非法 —— 等价于白名单为空，即不信任任何代理，转发头整条被丢弃；
+ *  3. 前缀 0 —— 等于把限流与锁定的 key 交给任意客户端自选。
+ *
+ * @param {string[]} rules
+ * @returns {{ valid: string[], invalid: { rule: string, reason: string }[], open: string[] }}
+ */
+export function auditTrustedProxies(rules) {
+  const valid = [];
+  const invalid = [];
+  const open = [];
+  for (const item of Array.isArray(rules) ? rules : []) {
+    const text = String(item ?? '').trim();
+    if (!text) continue;
+    const parsed = parseTrustedRule(text);
+    if (!parsed.ok) {
+      invalid.push({ rule: text, reason: parsed.reason });
+      continue;
+    }
+    valid.push(text);
+    if (parsed.rule.prefix === 0) open.push(text);
+  }
+  return { valid, invalid, open };
+}
+
+/**
  * CIDR / 单 IP 匹配，IPv4 与 IPv6 各自按自身位宽比较（32 / 128）。
  *
  * 地址族必须一致：`0.0.0.0/0` 不匹配任何 IPv6 地址，`::/0` 也不匹配 IPv4。
  * 前缀长度按族校验，`1.2.3.4/64` 这种跨族前缀视为非法配置而不是当成 /32。
  */
 function ipMatchesCidr(ip, rule) {
-  const raw = String(rule || '').trim();
-  if (!raw) return false;
   const target = parseIpAddress(ip);
   if (!target) return false;
-  const slash = raw.indexOf('/');
-  const net = parseIpAddress(slash === -1 ? raw : raw.slice(0, slash));
-  if (!net || net.family !== target.family) return false;
-  if (slash === -1) {
-    if (target.family === 4 && net.family === 4) return target.v4 === net.v4;
-    if (target.family === 6 && net.family === 6) return target.v6 === net.v6;
-    return false;
+  const parsed = parseTrustedRule(rule);
+  if (!parsed.ok) return false;
+  const r = parsed.rule;
+  if (r.family !== target.family) return false;
+  if (r.prefix === 0) return true;
+  if (r.family === 4) {
+    const mask = (0xffffffff << (32 - r.prefix)) >>> 0;
+    return (target.v4 & mask) === (r.net & mask);
   }
-  const prefix = Number(raw.slice(slash + 1));
-  const bits = target.family === 4 ? 32 : 128;
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) return false;
-  if (prefix === 0) return true;
-  if (target.family === 4 && net.family === 4) {
-    const mask = (0xffffffff << (32 - prefix)) >>> 0;
-    return (target.v4 & mask) === (net.v4 & mask);
-  }
-  if (target.family === 6 && net.family === 6) {
-    const shift = BigInt(128 - prefix);
-    return target.v6 >> shift === net.v6 >> shift;
-  }
-  return false;
+  const shift = BigInt(128 - r.prefix);
+  return target.v6 >> shift === r.net >> shift;
 }
 
 function isTrustedProxyPeer(socketIp, trustedProxies = []) {

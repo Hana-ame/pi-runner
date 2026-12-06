@@ -859,6 +859,66 @@ test('SECURITY: trustedProxies 支持 IPv6 CIDR，按 128 位前缀而非 32 位
   assert.equal(getClientIp(req('::1'), proxies(['fd00::/8'])), '::1');
 });
 
+test('SECURITY: 白名单写错在启动期就被点名，而不是运行期静默', async () => {
+  const { auditTrustedProxies } = await import('../src/auth.js');
+  const { loadConfig } = await import('../src/config.js');
+  const { createPiRunnerServer } = await import('../src/server.js');
+
+  const audit = auditTrustedProxies([
+    '172.16.0.0/12',
+    ' 2001:db8::/32 ',
+    '127.0.0.1',
+    'localhost', // 域名不是 IP 字面量
+    '10.0.0.0/64', // IPv4 写了 IPv6 的前缀长度
+    'fd00::/129', // 前缀越界
+    '1.2.3.256/24', // 非法八位组
+    '::ffff:1.2.3.4/128', // 折叠成 v4 后 /128 越界
+    '10.0.0.0/8x', // 前缀不是数字
+    '0.0.0.0/0',
+    '::/0',
+    '   ',
+  ]);
+  assert.deepEqual(audit.valid, ['172.16.0.0/12', '2001:db8::/32', '127.0.0.1', '0.0.0.0/0', '::/0']);
+  assert.deepEqual(audit.open, ['0.0.0.0/0', '::/0']);
+  assert.deepEqual(
+    audit.invalid.map((i) => i.rule),
+    ['localhost', '10.0.0.0/64', 'fd00::/129', '1.2.3.256/24', '::ffff:1.2.3.4/128', '10.0.0.0/8x']
+  );
+  assert.match(audit.invalid[1].reason, /IPv4.*\/32/s);
+  assert.match(audit.invalid[2].reason, /\/128/);
+  assert.match(audit.invalid[4].reason, /mapped|点分/);
+
+  // 启动侧：非法条目逐条点名；全部非法时额外说明「没有对端被授权」
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-trusted-audit-'));
+  const captureWarnings = async (env) => {
+    const warnings = [];
+    const orig = console.warn;
+    console.warn = (msg) => warnings.push(String(msg));
+    try {
+      const cfg = loadConfig({ PI_DATA_DIR: tmpDir, PI_NO_AUTH: 'true', PI_SANDBOX_MODE: 'direct', ...env });
+      const { closeAll } = createPiRunnerServer(cfg);
+      await closeAll();
+      return warnings;
+    } finally {
+      console.warn = orig;
+    }
+  };
+
+  const broken = await captureWarnings({ PI_TRUST_PROXY_HOPS: '1', PI_TRUSTED_PROXIES: 'localhost,10.0.0.0/64' });
+  assert.ok(broken.some((w) => w.includes('「localhost」不会生效')), broken.join('\n'));
+  assert.ok(broken.some((w) => w.includes('「10.0.0.0/64」不会生效')), broken.join('\n'));
+  assert.ok(broken.some((w) => w.includes('没有对端被授权')), broken.join('\n'));
+
+  const wide = await captureWarnings({ PI_TRUSTED_PROXIES: '0.0.0.0/0' });
+  assert.ok(wide.some((w) => w.includes('匹配所有对端')), wide.join('\n'));
+
+  // 合法配置不产生白名单噪音
+  const clean = await captureWarnings({ PI_TRUST_PROXY_HOPS: '1', PI_TRUSTED_PROXIES: '172.16.0.0/12,2001:db8::/32' });
+  assert.equal(clean.filter((w) => w.includes('PI_TRUSTED_PROXIES')).length, 0, clean.join('\n'));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
 
 test('SECURITY: workspace path resolution must reject symlink escapes', async () => {
   const { resolveSafeWorkspacePath } = await import('../src/workspaceTools.js');
