@@ -37,6 +37,7 @@ import { BACKEND_IDS, createBackendManager, isValidProtocol } from './backendReg
 import { renderAdminDashboardHtml } from './adminUi.js';
 import { TerminalPassthroughProcess, getTerminalPtyBackend } from './terminalBridge.js';
 import { createFnEngine } from './routes/fn.js';
+import { createPiGate } from './gate/index.js';
 import { createDshPluginBridge } from './dshPluginBridge.js';
 import { createRunRouteHandler } from './runRoutes.js';
 import {
@@ -171,6 +172,7 @@ export function createPiRunnerServer(config, deps = {}) {
   }
   const publicRateCheck = createRateLimiter(config.publicRateLimitPerMin);
   const adminAuthGuard = createAuthFailureGuard();
+  const gate = createPiGate(config, { adminAuthGuard });
   const fnEngine = createFnEngine(config, { adminAuthGuard, buildUiCsp, generateCspNonce, applyCspNonce });
   const dshPluginBridge = createDshPluginBridge(config, { adminAuthGuard, spawnImpl: deps.dshSpawnImpl, runCliImpl: deps.dshRunCliImpl });
 
@@ -1006,6 +1008,7 @@ export function createPiRunnerServer(config, deps = {}) {
   const handleAdminRoutes = createAdminRouteHandler({
     config,
     SCOPED_TRIGGER_FORBIDDEN_PARAMS,
+    gate,
     adminAuthGuard,
     adminSessions,
     allowedWorkdirRoots,

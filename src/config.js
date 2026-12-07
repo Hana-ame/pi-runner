@@ -1,3 +1,5 @@
+import { loadPiGateConfig, MIN_ADMIN_KEY_LENGTH, validateAdminKey, validateSecretKey } from './gate/config.js';
+export { MIN_ADMIN_KEY_LENGTH, validateAdminKey, validateSecretKey };
 /**
  * @file src/config.js
  * @description Runtime configuration loader for pi-runner (zero external dependencies).
@@ -17,59 +19,6 @@
 
 import os from 'node:os';
 import path from 'node:path';
-
-export const MIN_ADMIN_KEY_LENGTH = 16;
-
-const PLACEHOLDER_KEY_PATTERNS = [
-  /^change[-_]?me\b/i,
-  /^replace[-_]?me\b/i,
-  /^your[-_]?admin[-_]?key/i,
-  /^placeholder/i,
-  /^example[-_]?key/i,
-  /^todo\b/i,
-];
-
-/**
- * Validates that a secret key env var is non-empty, not a placeholder (e.g. `change-me-*`),
- * and at least 16 characters long.
- * @param {unknown} rawKey
- * @param {string} [envName='PI_ADMIN_KEY']
- * @returns {{ ok: boolean, error?: string }}
- */
-export function validateSecretKey(rawKey, envName = 'PI_ADMIN_KEY') {
-  const key = typeof rawKey === 'string' ? rawKey.trim() : '';
-  if (!key) {
-    return {
-      ok: false,
-      error: `${envName} is required and must be non-empty (fail-closed startup).`,
-    };
-  }
-  for (const re of PLACEHOLDER_KEY_PATTERNS) {
-    if (re.test(key)) {
-      return {
-        ok: false,
-        error: `${envName} must not use a placeholder value (matched ${re}); generate a strong secret (>= ${MIN_ADMIN_KEY_LENGTH} chars).`,
-      };
-    }
-  }
-  if (key.length < MIN_ADMIN_KEY_LENGTH) {
-    return {
-      ok: false,
-      error: `${envName} must be at least ${MIN_ADMIN_KEY_LENGTH} characters long (got ${key.length}).`,
-    };
-  }
-  return { ok: true };
-}
-
-/**
- * Validates that `PI_ADMIN_KEY` is non-empty, not a placeholder (e.g. `change-me-*`),
- * and at least 16 characters long.
- * @param {unknown} rawKey
- * @returns {{ ok: boolean, error?: string }}
- */
-export function validateAdminKey(rawKey) {
-  return validateSecretKey(rawKey, 'PI_ADMIN_KEY');
-}
 
 function parsePositiveInt(raw, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   const n = Number(raw);
@@ -116,7 +65,7 @@ export function loadConfig(env = process.env) {
   const atlasMcpArgsRaw = String(env.PI_MCP_ARGS || '/app/atlas/dist-server/mcp-server.mjs').trim();
   const atlasMcpArgs = atlasMcpArgsRaw ? atlasMcpArgsRaw.split(/\s+/).filter(Boolean) : [];
 
-  const noAuth = parseBool(env.PI_NO_AUTH);
+  const gateCfg = loadPiGateConfig(env);
   const useHostSessions = parseBool(env.PI_USE_HOST_SESSIONS);
   const publicEnabled = parseBool(env.PI_PUBLIC_ENABLED);
   const trustXRealIp = parseBool(env.PI_TRUST_X_REAL_IP);
@@ -145,11 +94,9 @@ export function loadConfig(env = process.env) {
     piCodingAgentDir,
     useHostSessions,
     publicEnabled,
-    noAuth,
+    ...gateCfg,
     workspacesDir,
     allowedWorkdirRoots,
-    // Strictly separated: PI_ADMIN_KEY never falls back to any other key
-    adminKey: String(env.PI_ADMIN_KEY || '').trim(),
     atlasBaseUrl: String(env.PI_ATLAS_BASE_URL || 'http://127.0.0.1:8787').trim().replace(/\/+$/, ''),
     atlasAgentApiKey: String(env.PI_ATLAS_AGENT_API_KEY || '').trim(),
     atlasMcpCmd: String(env.PI_MCP_CMD || 'node').trim(),
@@ -163,11 +110,7 @@ export function loadConfig(env = process.env) {
       if (m === 'fork' || m === 'bwrap') return m;
       throw new Error(`Invalid PI_FN_EXEC_MODE="${env.PI_FN_EXEC_MODE}": expected "fork" or "bwrap"`);
     })(),
-    // Independent function-management admin key (NEVER falls back to PI_ADMIN_KEY)
-    fnAdminKey: String(env.PI_FN_ADMIN_KEY || '').trim(),
     // Scoped trigger key passed to function workers (allows existing-session prompt/observe only)
-    fnTriggerKey: String(env.PI_FN_TRIGGER_KEY || '').trim(),
-    fnExecKey: String(env.PI_FN_EXEC_KEY || '').trim(),
     fnAtlasUrl: String(env.PI_FN_ATLAS_URL || '').trim(),
     fnGitgwUrl: String(env.PI_FN_GITGW_URL || '').trim(),
     fnSelfUrl: String(env.PI_FN_SELF_URL || '').trim(),
@@ -315,11 +258,6 @@ export function loadConfig(env = process.env) {
     // Number of trusted reverse proxies in front of pi-runner, used to resolve
     // the real client IP from X-Forwarded-For (and X-Real-IP ONLY when PI_TRUST_X_REAL_IP=true)
     // ONLY when the direct socket peer is loopback or listed in PI_TRUSTED_PROXIES.
-    trustProxyHops: parseNonNegativeInt(env.PI_TRUST_PROXY_HOPS, 0, 10),
-    trustedProxies: String(env.PI_TRUSTED_PROXIES || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
     trustXRealIp,
     publicTimeoutMs: parsePositiveInt(env.PI_PUBLIC_TIMEOUT_MS, 180_000, 5_000, 1_800_000),
     maxPublicRuns: parsePositiveInt(env.PI_MAX_PUBLIC_RUNS, 100, 5, 1000),

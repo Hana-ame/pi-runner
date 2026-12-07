@@ -21,11 +21,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import {
-  createAuthFailureGuard,
-  getClientIp,
-  isAuthorizedAdmin,
-} from './auth.js';
+import { createPiGate } from './gate/index.js';
 import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 import {
   isForeignContainerEnvKey,
@@ -217,7 +213,7 @@ export function waitForTcpReady(host, port, { timeoutMs = 3000, intervalMs = 100
 }
 
 export function createDshPluginBridge(config, opts = {}) {
-  const adminAuthGuard = opts.adminAuthGuard || createAuthFailureGuard();
+  const gate = opts.gate || createPiGate(config, { adminAuthGuard: opts.adminAuthGuard });
   const spawnImpl = opts.spawnImpl || spawn;
   const runCliImpl = opts.runCliImpl || null;
   const waitForReadyImpl = opts.waitForReadyImpl || waitForTcpReady;
@@ -366,26 +362,7 @@ export function createDshPluginBridge(config, opts = {}) {
   }
 
   function checkAdminAuth(req, res) {
-    if (config.noAuth) return true;
-    const ip = getClientIp(req, config);
-    const lock = adminAuthGuard.checkLocked(ip);
-    if (lock.locked) {
-      res.setHeader('Retry-After', String(lock.retryAfterSec));
-      sendJson(res, 429, { ok: false, error: 'Too many failed auth attempts', retryAfterSec: lock.retryAfterSec }, config.corsOrigin);
-      return false;
-    }
-    if (!isAuthorizedAdmin(req, config.adminKey)) {
-      const failRes = adminAuthGuard.recordFailure(ip);
-      if (failRes.locked) {
-        res.setHeader('Retry-After', String(failRes.retryAfterSec));
-        sendJson(res, 429, { ok: false, error: 'Too many failed auth attempts', retryAfterSec: failRes.retryAfterSec }, config.corsOrigin);
-        return false;
-      }
-      sendJson(res, 401, { ok: false, error: 'Unauthorized: valid X-Pi-Admin-Key or Bearer token required' }, config.corsOrigin);
-      return false;
-    }
-    adminAuthGuard.recordSuccess(ip);
-    return true;
+    return gate.requireAdmin(req, res, sendJson);
   }
 
   async function proxyToDshApi(req, res, upstreamPathWithQuery) {

@@ -180,8 +180,13 @@ export async function runRemoteRunnerOnce({
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      redirect: 'manual',
       signal: ctrl.signal,
     });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      return { ok: false, status: 'error', response: '', error: `Remote runner rejected redirect (${res.status})` };
+    }
     const data = await res.json().catch(() => ({}));
     return {
       ok: Boolean(res.ok && data.ok !== false),
@@ -223,6 +228,9 @@ export async function proxyRemoteWorkspaceRequest({
   const base = normalizeRemoteUrl(remoteUrl);
   if (!base) {
     return { status: 502, data: { ok: false, error: 'Missing or invalid remote pi-runner URL' } };
+  }
+  if (hopCount >= MAX_REMOTE_HOPS) {
+    return { status: 508, data: { ok: false, error: `Loop detected: X-Pi-Runner-Hop (${hopCount}) reached limit (${MAX_REMOTE_HOPS})` } };
   }
   const url = `${base}/pi/admin/${encodeRoomPath(room)}/${encodeURIComponent(nodeId)}/${action}${search || ''}`;
   const ctrl = new AbortController();
@@ -354,8 +362,13 @@ export class RemoteRunnerProcess {
         const res = await this.fetcher(`${this._baseSessionUrl()}/stream${queryStr}`, {
           method: 'GET',
           headers,
+          redirect: 'manual',
           signal: ctrl.signal,
         });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel?.().catch(() => {});
+          throw new Error(`Remote SSE rejected redirect (${res.status})`);
+        }
         if (!res.ok || !res.body) {
           throw new Error(`Remote SSE HTTP ${res.status}`);
         }
@@ -415,11 +428,15 @@ export class RemoteRunnerProcess {
     timer.unref?.();
     try {
       const headers = this._headers(body !== null ? { 'Content-Type': 'application/json' } : {});
-      const init = { method, headers, signal: ctrl.signal };
+      const init = { method, headers, redirect: 'manual', signal: ctrl.signal };
       if (body !== null && method !== 'GET') {
         init.body = JSON.stringify(body);
       }
       const res = await this.fetcher(`${this._baseSessionUrl()}${suffix}`, init);
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`Remote pi-runner rejected redirect (${res.status})`);
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || `Remote pi-runner HTTP ${res.status}`);

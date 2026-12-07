@@ -57,6 +57,18 @@ jobs:
           done < <(find . -path ./node_modules -prune -o \( -name '*.js' -o -name '*.mjs' \) -print)
           exit $fail
 
+      - name: Forbid any changelog.md file (case-insensitive)
+        run: |
+          found=$(find . -path './.git' -prune -o -path './node_modules' -prune -o -iname 'changelog.md' -print)
+          if [ -n "$found" ]; then
+            echo "::error::Forbidden changelog.md file(s) found (move into changelog/<version>.md):"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Gate/feature boundary check
+        run: node scripts/check-gate-boundary.mjs
+
       - name: Test
         run: npm test
 

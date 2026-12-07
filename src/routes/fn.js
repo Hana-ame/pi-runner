@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createAuthFailureGuard, extractAdminKey, getClientIp, timingSafeSecretEqual } from '../auth.js';
+import { createPiGate } from '../gate/index.js';
 import { compileTs } from '../fnCompiler.js';
 import { FnJobStore } from '../fnJobStore.js';
 import { renderManageHtml } from '../fnManageUi.js';
@@ -282,8 +282,10 @@ export function createFnEngine(config, deps = {}) {
     ttlMs: config.fnJobTtlMs,
     maxJobs: config.fnMaxJobs,
   });
-  const adminAuthGuard = deps.adminAuthGuard || createAuthFailureGuard();
-  const execAuthGuard = deps.execAuthGuard || createAuthFailureGuard();
+  const gate = deps.gate || createPiGate(config, {
+    fnAdminAuthGuard: deps.adminAuthGuard,
+    fnExecAuthGuard: deps.execAuthGuard,
+  });
   const generateCspNonce =
     typeof deps.generateCspNonce === 'function'
       ? deps.generateCspNonce
@@ -319,135 +321,12 @@ export function createFnEngine(config, deps = {}) {
     return next;
   }
 
-  function getEffectiveFnAdminKey() {
-    // Strictly separated: PI_FN_ADMIN_KEY NEVER falls back to PI_ADMIN_KEY
-    return config.fnAdminKey || '';
-  }
-
-  function isAdminAuthorized(req) {
-    if (config.noAuth) return true;
-    const expected = getEffectiveFnAdminKey();
-    if (!expected) return false;
-    const provided = extractAdminKey(req);
-    return timingSafeSecretEqual(provided, expected);
-  }
-
   function requireAdminWithGuard(req, res) {
-    if (config.noAuth) return true;
-    if (!getEffectiveFnAdminKey()) {
-      sendJson(res, 403, { error: 'Forbidden: PI_FN_ADMIN_KEY is not configured' }, config.corsOrigin);
-      return false;
-    }
-    const clientIp = getClientIp(req, {
-      trustProxyHops: config.trustProxyHops,
-      trustedProxies: config.trustedProxies,
-      trustXRealIp: config.trustXRealIp,
-    });
-    const lockState = adminAuthGuard.checkLocked(clientIp);
-    if (lockState.locked) {
-      res.setHeader('Retry-After', String(lockState.retryAfterSec));
-      sendJson(
-        res,
-        429,
-        {
-          error: `Too many failed admin authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
-          retryAfterSec: lockState.retryAfterSec,
-        },
-        config.corsOrigin
-      );
-      return false;
-    }
-    if (!isAdminAuthorized(req)) {
-      const failRes = adminAuthGuard.recordFailure(clientIp);
-      if (failRes.locked) {
-        res.setHeader('Retry-After', String(failRes.retryAfterSec));
-        sendJson(
-          res,
-          429,
-          {
-            error: `Too many failed admin authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
-            retryAfterSec: failRes.retryAfterSec,
-          },
-          config.corsOrigin
-        );
-        return false;
-      }
-      sendJson(
-        res,
-        401,
-        {
-          error: 'Unauthorized: invalid or missing PI_FN_ADMIN_KEY',
-          remainingAttempts: failRes.remainingAttempts,
-        },
-        config.corsOrigin
-      );
-      return false;
-    }
-    adminAuthGuard.recordSuccess(clientIp);
-    return true;
-  }
-
-  function isExecAuthorized(req) {
-    if (config.noAuth) return true;
-    if (!config.fnExecKey) return false;
-    const provided = extractAdminKey(req);
-    // PI-P0-3: Strictly accept PI_FN_EXEC_KEY only (never PI_ADMIN_KEY or PI_FN_ADMIN_KEY)
-    return timingSafeSecretEqual(provided, config.fnExecKey);
+    return gate.requireFnAdmin(req, res, sendJson);
   }
 
   function requireExecWithGuard(req, res) {
-    if (config.noAuth) return true;
-    if (!config.fnExecKey) {
-      sendJson(res, 403, { error: 'Forbidden: PI_FN_EXEC_KEY is not configured' }, config.corsOrigin);
-      return false;
-    }
-    const clientIp = getClientIp(req, {
-      trustProxyHops: config.trustProxyHops,
-      trustedProxies: config.trustedProxies,
-      trustXRealIp: config.trustXRealIp,
-    });
-    const lockState = execAuthGuard.checkLocked(clientIp);
-    if (lockState.locked) {
-      res.setHeader('Retry-After', String(lockState.retryAfterSec));
-      sendJson(
-        res,
-        429,
-        {
-          error: `Too many failed authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
-          retryAfterSec: lockState.retryAfterSec,
-        },
-        config.corsOrigin
-      );
-      return false;
-    }
-    if (!isExecAuthorized(req)) {
-      const failRes = execAuthGuard.recordFailure(clientIp);
-      if (failRes.locked) {
-        res.setHeader('Retry-After', String(failRes.retryAfterSec));
-        sendJson(
-          res,
-          429,
-          {
-            error: `Too many failed authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
-            retryAfterSec: failRes.retryAfterSec,
-          },
-          config.corsOrigin
-        );
-        return false;
-      }
-      sendJson(
-        res,
-        401,
-        {
-          error: 'Unauthorized: invalid execute key',
-          remainingAttempts: failRes.remainingAttempts,
-        },
-        config.corsOrigin
-      );
-      return false;
-    }
-    execAuthGuard.recordSuccess(clientIp);
-    return true;
+    return gate.requireFnExec(req, res, sendJson);
   }
 
   async function scanDeployedFunctions() {

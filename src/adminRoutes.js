@@ -1,3 +1,4 @@
+import { createPiGate } from './gate/index.js';
 /**
  * @file adminRoutes.js
  * @description High-privilege /pi/admin/* route handlers extracted from server.js.
@@ -9,6 +10,7 @@ export function createAdminRouteHandler(deps) {
   const {
     config,
     SCOPED_TRIGGER_FORBIDDEN_PARAMS,
+    gate: injectedGate,
     adminAuthGuard,
     adminSessions,
     allowedWorkdirRoots,
@@ -36,7 +38,6 @@ export function createAdminRouteHandler(deps) {
     globalMuxEvents,
     globalMuxSubscribers,
     handleSseStream,
-    isAuthorizedAdmin,
     normalizeBackend,
     normalizeStopCondition,
     parseAfterSeq,
@@ -71,92 +72,15 @@ export function createAdminRouteHandler(deps) {
     writeWorkspaceMcpConfig,
   } = deps;
 
+  const gate = injectedGate || createPiGate(config, { adminAuthGuard });
+
   return async function handleAdminRoutes(req, res, urlObj, pathname, method) {
     if (!pathname.startsWith('/pi/admin/')) return false;
     await (async () => {
     if (pathname.startsWith('/pi/admin/')) {
-      let isFullAdmin = false;
-      let isScopedFnTrigger = false;
-      if (config.noAuth === true) {
-        isFullAdmin = true;
-      } else {
-        if (!config.adminKey) {
-          return sendJson(
-            res,
-            403,
-            { ok: false, error: 'PI_ADMIN_KEY is not configured on server (separated from PI_ATLAS_AGENT_API_KEY)' },
-            config.corsOrigin
-          );
-        }
-        const adminIp = getClientIp(req, {
-          trustProxyHops: config.trustProxyHops,
-          trustedProxies: config.trustedProxies,
-          trustXRealIp: config.trustXRealIp,
-        });
-        const lockState = adminAuthGuard.checkLocked(adminIp);
-        if (lockState.locked) {
-          res.setHeader('Retry-After', String(lockState.retryAfterSec));
-          return sendJson(
-            res,
-            429,
-            {
-              ok: false,
-              error: `Too many failed admin authentication attempts; IP locked for ${lockState.retryAfterSec}s`,
-              retryAfterSec: lockState.retryAfterSec,
-            },
-            config.corsOrigin
-          );
-        }
-        isFullAdmin = isAuthorizedAdmin(req, config.adminKey);
-        isScopedFnTrigger =
-          !isFullAdmin &&
-          Boolean(config.fnTriggerKey) &&
-          isAuthorizedAdmin(req, config.fnTriggerKey);
-        if (!isFullAdmin && !isScopedFnTrigger) {
-          const failRes = adminAuthGuard.recordFailure(adminIp);
-          if (failRes.locked) {
-            res.setHeader('Retry-After', String(failRes.retryAfterSec));
-            return sendJson(
-              res,
-              429,
-              {
-                ok: false,
-                error: `Too many failed admin authentication attempts; IP locked for ${failRes.retryAfterSec}s`,
-                retryAfterSec: failRes.retryAfterSec,
-              },
-              config.corsOrigin
-            );
-          }
-          return sendJson(
-            res,
-            401,
-            {
-              ok: false,
-              error: 'Unauthorized: invalid or missing X-Pi-Admin-Key',
-              remainingAttempts: failRes.remainingAttempts,
-            },
-            config.corsOrigin
-          );
-        }
-        adminAuthGuard.recordSuccess(adminIp);
-      }
-
-      // Scoped function-worker key (`PI_FN_TRIGGER_KEY`) may only trigger/observe existing sessions,
-      // never create new sessions, pass high-risk params, execute arbitrary shell commands,
-      // mutate workspace files, or alter backends.
-      if (isScopedFnTrigger) {
-        const allowedScoped =
-          (method === 'GET' && pathname === '/pi/admin/sessions') ||
-          /^\/pi\/admin\/(?:sessions\/)?.+\/[^/]+\/(prompt|steer|follow-up|state|messages|stream|trace)$/.test(pathname);
-        if (!allowedScoped) {
-          return sendJson(
-            res,
-            403,
-            { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY is not permitted on this admin endpoint' },
-            config.corsOrigin
-          );
-        }
-      }
+      const auth = gate.authorizeAdminRoute(req, res, { pathname, method, sendJson });
+      if (!auth.ok) return;
+      const { isFullAdmin, isScopedFnTrigger } = auth;
 
       // List all 6 unified CLI backends and their host availability
       if (method === 'GET' && pathname === '/pi/admin/backends') {
@@ -165,7 +89,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.7',
+            version: '1.5.8',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -180,7 +104,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.7',
+            version: '1.5.8',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },
@@ -729,13 +653,9 @@ export function createAdminRouteHandler(deps) {
           return sendJson(res, 200, await inspectWorkspaceGit(workspaceDir, fileFilter), config.corsOrigin);
         }
         if (method === 'POST' && action === 'exec') {
-          if (config.noAuth && process.env.PI_ALLOW_WORKSPACE_EXEC !== 'true') {
-            return sendJson(
-              res,
-              403,
-              { ok: false, error: 'Workspace command execution is disabled when PI_NO_AUTH=true unless PI_ALLOW_WORKSPACE_EXEC=true is set' },
-              config.corsOrigin
-            );
+          const execAllowed = gate.checkWorkspaceExecAllowed(process.env);
+          if (!execAllowed.ok) {
+            return sendJson(res, execAllowed.status, { ok: false, error: execAllowed.error }, config.corsOrigin);
           }
           let body;
           try { body = await readJsonBody(req, config.maxBodyBytes); }
@@ -746,7 +666,7 @@ export function createAdminRouteHandler(deps) {
       }
 
       if (method === 'GET' && action === 'stream') {
-        if (isScopedFnTrigger && !config.noAuth) {
+        if (gate.shouldEnforceScopedRestrictions(isScopedFnTrigger)) {
           const existing = adminSessions.get(key);
           if (!existing || !existing.proc || existing.proc.closed) {
             return sendJson(res, 403, { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY cannot create new sessions' }, config.corsOrigin);
@@ -860,7 +780,7 @@ export function createAdminRouteHandler(deps) {
       }
 
       if (method === 'GET' && (action === 'messages' || action === 'stats' || action === 'tree' || action === 'models')) {
-        if (isScopedFnTrigger && !config.noAuth) {
+        if (gate.shouldEnforceScopedRestrictions(isScopedFnTrigger)) {
           const existing = adminSessions.get(key);
           if (!existing || !existing.proc || existing.proc.closed) {
             return sendJson(res, 403, { ok: false, error: 'Forbidden: scoped PI_FN_TRIGGER_KEY cannot create new sessions' }, config.corsOrigin);
@@ -940,7 +860,7 @@ export function createAdminRouteHandler(deps) {
 
           let session;
           let stopCondition;
-          if (isScopedFnTrigger && !config.noAuth) {
+          if (gate.shouldEnforceScopedRestrictions(isScopedFnTrigger)) {
             // PI-P0-1: Scoped PI_FN_TRIGGER_KEY must NEVER create new sessions or supply high-risk params
             for (const forbiddenKey of SCOPED_TRIGGER_FORBIDDEN_PARAMS) {
               if (body[forbiddenKey] !== undefined) {
