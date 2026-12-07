@@ -393,7 +393,7 @@ test('v0.2.0: key separation, guest tool allowlist, manual MCP injection, unatte
     assert.equal(mcpOn.ok, true);
     assert.equal(mcpOn.atlasMcpInjected, true);
     const mcpRaw = JSON.parse(fs.readFileSync(mcpOn.mcpPath, 'utf8'));
-    assert.equal(mcpRaw.mcpServers.atlas.env.AGENT_API_KEY, 'separate-atlas-key');
+    assert.equal(mcpRaw.mcpServers.atlas.env.ATLAS_AGENT_API_KEY, 'separate-atlas-key');
     assert.equal(mcpRaw.mcpServers.atlas.env.PI_ADMIN_KEY, undefined);
 
     // Unattended prompt with stopRegex triggers auto-approve + stop_condition_triggered

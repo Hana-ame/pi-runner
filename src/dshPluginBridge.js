@@ -91,14 +91,25 @@ export function validateDshPluginName(rawName) {
  * Builds an isolated environment for managed `dsh` child processes:
  * strips all `PI_OWN_SECRET_KEYS`, `PI_*` control secrets, and foreign container prefixes.
  */
+const SAFE_DSH_ENV_UPPER = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
+  'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM', 'NODE_ENV',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+]);
+
 export function buildSanitizedDshEnv(config, baseEnv = process.env) {
   const out = {};
   for (const [key, val] of Object.entries(baseEnv || {})) {
     if (val === undefined) continue;
-    if (PI_OWN_SECRET_KEYS.has(key)) continue;
-    if (isForeignContainerEnvKey(key)) continue;
-    if (key.toUpperCase().startsWith('PI_')) continue;
-    out[key] = String(val);
+    const upper = key.toUpperCase();
+    if (PI_OWN_SECRET_KEYS.has(key) || PI_OWN_SECRET_KEYS.has(upper)) continue;
+    if (isForeignContainerEnvKey(upper)) continue;
+    if (upper.startsWith('PI_')) continue;
+    if (SAFE_DSH_ENV_UPPER.has(upper) || upper.startsWith('DSH_')) {
+      out[key] = String(val);
+    }
   }
   out.DSH_HOME = config.dshHome;
   out.DSH_WEB_HOST = '127.0.0.1';
@@ -364,7 +375,12 @@ export function createDshPluginBridge(config, opts = {}) {
       return false;
     }
     if (!isAuthorizedAdmin(req, config.adminKey)) {
-      adminAuthGuard.recordFailure(ip);
+      const failRes = adminAuthGuard.recordFailure(ip);
+      if (failRes.locked) {
+        res.setHeader('Retry-After', String(failRes.retryAfterSec));
+        sendJson(res, 429, { ok: false, error: 'Too many failed auth attempts', retryAfterSec: failRes.retryAfterSec }, config.corsOrigin);
+        return false;
+      }
       sendJson(res, 401, { ok: false, error: 'Unauthorized: valid X-Pi-Admin-Key or Bearer token required' }, config.corsOrigin);
       return false;
     }

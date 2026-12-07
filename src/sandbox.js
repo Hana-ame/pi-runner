@@ -363,7 +363,7 @@ export function writeWorkspaceMcpConfig(workspaceDir, config) {
     env.ATLAS_BASE_URL = String(config.atlasBaseUrl);
   }
   if (config.atlasAgentApiKey) {
-    env.AGENT_API_KEY = String(config.atlasAgentApiKey);
+    env.ATLAS_AGENT_API_KEY = String(config.atlasAgentApiKey);
   }
   mcpServers.atlas = {
     type: 'stdio',

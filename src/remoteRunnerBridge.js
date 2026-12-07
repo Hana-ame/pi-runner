@@ -233,12 +233,16 @@ export async function proxyRemoteWorkspaceRequest({
       'X-Pi-Runner-Hop': String(hopCount + 1),
     };
     if (remoteAdminKey) headers.Authorization = `Bearer ${remoteAdminKey}`;
-    const init = { method, headers, signal: ctrl.signal };
+    const init = { method, headers, redirect: 'manual', signal: ctrl.signal };
     if (body !== null && body !== undefined && method !== 'GET' && method !== 'DELETE') {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
     const res = await fetcher(url, init);
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      return { status: 502, data: { ok: false, error: `Remote workspace proxy rejected redirect (${res.status})` } };
+    }
     const data = await res.json().catch(() => ({ ok: res.ok }));
     return { status: res.status, data };
   } catch (err) {
