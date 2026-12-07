@@ -44,7 +44,7 @@ const MUTANTS = [
       '让 getClientIp 重新盲信 X-Forwarded-For 最左段（修复前的漏洞行为）。' +
       '正确实现是从右往左走 trustProxyHops 跳，取最右那一跳；盲信最左段意味着' +
       '客户端只要每次换一个伪造的 XFF 前缀就能拿到新的限流桶，渐进锁定永不触发。',
-    file: 'src/auth.js',
+    file: 'src/gate/auth.js',
     // X-Real-IP 现在收在 PI_TRUST_X_REAL_IP 开关后面，旧的 find 片段（直读
     // x-real-ip 的那段）已不复存在。改为直接攻击「从右往左走 hops」这一步。
     // v1.5.4 起最右一跳改走 parseIpLiteral，find 随之重校准。
@@ -60,7 +60,7 @@ const MUTANTS = [
       '让 XFF 最右一跳退回 normalizeIpCandidate —— 它只去空白/分隔符/剥 ::ffff:，' +
       '不判断是不是 IP。于是 "abc"、"1.2.3.4:5678" 各自成为一个锁定桶，' +
       '攻击者轮换垃圾值就等于轮换桶，管理员口令的 60/300/900 渐进锁定失效。',
-    file: 'src/auth.js',
+    file: 'src/gate/auth.js',
     find: `        const hop = parseIpLiteral(parts[idx]);
         if (hop) return hop;`,
     replace: `        return normalizeIpCandidate(parts[idx]);`,
@@ -73,7 +73,7 @@ const MUTANTS = [
       '把「转发头只在 trustProxyHops > 0 且直连对端是可信代理时才采信」这个前置' +
       '门禁摘掉。摘掉后任意公网客户端直连 dens 一个伪造的 X-Forwarded-For 就能' +
       '自选限流桶，防爆破与 IP 锁定同时失效 —— 这是比「走错跳数」更彻底的绕过。',
-    file: 'src/auth.js',
+    file: 'src/gate/auth.js',
     find: `  const canTrustProxyHeaders = trustProxyHops > 0 && isTrustedProxyPeer(socketIp, trustedProxies);`,
     replace: `  const canTrustProxyHeaders = true;`,
     guardTest: 'X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lockout',
@@ -94,7 +94,7 @@ const MUTANTS = [
     id: 'lockout-guard-disabled',
     security: '渐进式 IP 锁定',
     description: '让锁定永不生效（模拟防爆破被关掉）',
-    file: 'src/auth.js',
+    file: 'src/gate/auth.js',
     find: `      if (rec.failures > maxFreeAttempts) {`,
     replace: `      if (false && rec.failures > maxFreeAttempts) {`,
     guardTest: 'SMS-OTP-style progressive IP lockout',
@@ -106,7 +106,7 @@ const MUTANTS = [
       '把前缀上限退回 32 位（修复前的行为）。IPv6 白名单于是永远不命中 —— ' +
       '按 IPv6 部署时代理对端不再被信任，CF-Connecting-IP 与 XFF 整条被丢弃，' +
       '限流与锁定退化成「所有客户端共用一个桶」。',
-    file: 'src/auth.js',
+    file: 'src/gate/auth.js',
     // v1.5.6 起前缀校验移进 parseTrustedRule（校验与匹配同源），find 随之重校准。
     find: `  const bits = addr.family === 4 ? 32 : 128;`,
     replace: `  const bits = 32;`,
