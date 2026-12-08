@@ -15,7 +15,16 @@ import { spawn } from 'node:child_process';
 import { StrictLfJsonlDecoder, encodeJsonlFrame } from './jsonlFramer.js';
 import { resolveCrossPlatformSpawn, safeKillChild } from './platform.js';
 
-export const STREAM_JSON_BACKENDS = new Set(['agy', 'claude', 'codebuddy', 'qoder', 'cursor']);
+import {
+  CLI_DIALECT_ADAPTERS,
+  STREAM_JSON_BACKENDS,
+  buildOneShotArgs,
+  buildStreamArgs,
+  buildUserStdinFrame,
+  getCliDialectAdapter,
+  getConvStateFile,
+} from './streamJsonAdapters.js';
+export { CLI_DIALECT_ADAPTERS, STREAM_JSON_BACKENDS, getCliDialectAdapter };
 
 function resolveCliSpawn(binPath, args) {
   return resolveCrossPlatformSpawn(binPath, args);
@@ -23,11 +32,6 @@ function resolveCliSpawn(binPath, args) {
 
 import { extractToolFilePath } from './toolPathUtils.js';
 export { extractToolFilePath };
-
-function getConvStateFile(backend) {
-  if (backend === 'agy') return 'agy-conversation.json';
-  return `${backend}-session.json`;
-}
 
 export function loadSavedStreamSessionId(sessionDir, backend = 'agy') {
   if (!sessionDir) return '';
@@ -64,180 +68,6 @@ export function clearSavedStreamSessionId(sessionDir, backend = 'agy') {
   } catch {
     // ignore
   }
-}
-
-function buildOneShotArgs(backend, opts) {
-  const {
-    message,
-    conversationId = '',
-    model = '',
-    effort = '',
-    agent = '',
-    mode = '',
-    permissionMode = '',
-    dangerouslySkipPermissions = false,
-    sandbox = false,
-    printTimeout = '',
-    maxTurns = 0,
-    cwd = '',
-    extraArgs = [],
-  } = opts;
-
-  const args = ['-p', String(message), '--output-format', 'json'];
-
-  if (backend === 'agy') {
-    if (conversationId) args.push('--conversation', String(conversationId));
-    if (model) args.push('--model', String(model));
-    if (effort) args.push('--effort', String(effort));
-    if (agent) args.push('--agent', String(agent));
-    if (mode) args.push('--mode', String(mode));
-    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
-    if (sandbox) args.push('--sandbox');
-    if (printTimeout) args.push('--print-timeout', String(printTimeout));
-  } else if (backend === 'codebuddy') {
-    if (conversationId) args.push('--resume', String(conversationId));
-    if (model) args.push('--model', String(model));
-    if (agent) args.push('--agent', String(agent));
-    if (dangerouslySkipPermissions) {
-      args.push('--dangerously-skip-permissions');
-    } else if (permissionMode) {
-      args.push('--permission-mode', String(permissionMode));
-    }
-    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-    if (sandbox) args.push('--sandbox');
-  } else if (backend === 'qoder') {
-    if (conversationId) args.push('--session-id', String(conversationId));
-    if (model) args.push('--model', String(model));
-    if (cwd) args.push('--cwd', String(cwd));
-    if (dangerouslySkipPermissions) {
-      args.push('--yolo');
-    } else if (permissionMode) {
-      args.push('--permission-mode', String(permissionMode));
-    }
-    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-  } else if (backend === 'zcode') {
-    const zArgs = ['--prompt', String(message), '--json'];
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) zArgs.push(...extraArgs);
-    return zArgs;
-  } else if (backend === 'claude') {
-    if (conversationId) args.push('--resume', String(conversationId));
-    if (model) args.push('--model', String(model));
-    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
-    else if (permissionMode) args.push('--permission-mode', String(permissionMode));
-    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-  } else if (backend === 'cursor') {
-    if (model) args.push('--model', String(model));
-  } else if (backend === 'codex') {
-    const cArgs = ['exec', '--json'];
-    if (model) cArgs.push('--model', String(model));
-    if (dangerouslySkipPermissions) cArgs.push('--dangerously-bypass-approvals-and-sandbox');
-    cArgs.push(String(message));
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) cArgs.push(...extraArgs);
-    return cArgs;
-  } else if (backend === 'opencode') {
-    const oArgs = ['run', '--format', 'json'];
-    if (model) oArgs.push('--model', String(model));
-    if (dangerouslySkipPermissions) oArgs.push('--auto');
-    oArgs.push(String(message));
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) oArgs.push(...extraArgs);
-    return oArgs;
-  } else if (backend === 'muse') {
-    const mArgs = ['exec', String(message)];
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) mArgs.push(...extraArgs);
-    return mArgs;
-  } else if (backend === 'kiro') {
-    const kArgs = ['chat', '--no-interactive', String(message)];
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) kArgs.push(...extraArgs);
-    return kArgs;
-  } else if (backend === 'dsh') {
-    const dArgs = ['--profile', 'headless', String(message)];
-    if (Array.isArray(extraArgs) && extraArgs.length > 0) dArgs.push(...extraArgs);
-    return dArgs;
-  }
-
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) args.push(...extraArgs);
-  return args;
-}
-
-function buildStreamArgs(backend, opts) {
-  const {
-    conversationId = '',
-    model = '',
-    effort = '',
-    agent = '',
-    mode = '',
-    permissionMode = '',
-    dangerouslySkipPermissions = false,
-    sandbox = false,
-    printTimeout = '',
-    maxTurns = 0,
-    cwd = '',
-  } = opts;
-
-  if (backend === 'agy') {
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
-    if (conversationId) args.push('--conversation', conversationId);
-    if (model) args.push('--model', model);
-    if (effort) args.push('--effort', effort);
-    if (agent) args.push('--agent', agent);
-    if (mode) args.push('--mode', mode);
-    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
-    if (sandbox) args.push('--sandbox');
-    if (printTimeout) args.push('--print-timeout', printTimeout);
-    return args;
-  }
-
-  if (backend === 'claude') {
-    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose'];
-    if (conversationId) args.push('--resume', conversationId);
-    if (model) args.push('--model', model);
-    if (dangerouslySkipPermissions) args.push('--dangerously-skip-permissions');
-    else if (permissionMode) args.push('--permission-mode', permissionMode);
-    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-    return args;
-  }
-
-  if (backend === 'cursor') {
-    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json'];
-    if (model) args.push('--model', model);
-    return args;
-  }
-
-  if (backend === 'codebuddy') {
-    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages'];
-    if (conversationId) args.push('--resume', conversationId);
-    if (model) args.push('--model', model);
-    if (agent) args.push('--agent', agent);
-    if (dangerouslySkipPermissions) {
-      args.push('--dangerously-skip-permissions');
-    } else if (permissionMode) {
-      args.push('--permission-mode', permissionMode);
-    }
-    if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-    if (sandbox) args.push('--sandbox');
-    return args;
-  }
-
-  // qoder
-  const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json'];
-  if (conversationId) args.push('--session-id', conversationId);
-  if (model) args.push('--model', model);
-  if (cwd) args.push('--cwd', cwd);
-  if (dangerouslySkipPermissions) {
-    args.push('--yolo');
-  } else if (permissionMode) {
-    args.push('--permission-mode', permissionMode);
-  }
-  if (maxTurns > 0) args.push('--max-turns', String(maxTurns));
-  return args;
-}
-
-function buildUserStdinFrame(backend, message) {
-  if (backend === 'agy') {
-    return { event: 'user', message: { content: message } };
-  }
-  // Claude Code / CodeBuddy / Qoder stream-json user frame
-  return { type: 'user', message: { role: 'user', content: message } };
 }
 
 function parseOneShotJsonOutput(stdout, stderr, exitCode, fallbackConvId = '') {

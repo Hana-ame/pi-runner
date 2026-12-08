@@ -1,6 +1,6 @@
 // src/workdirGuard.js — Workdir boundary enforcement & scoped trigger key parameter restrictions
 import path from 'node:path';
-import { resolveSafeWorkspacePath } from './workspaceTools.js';
+import { resolveSafeWorkspacePath } from './toolPathUtils.js';
 
 export function resolveAllowedWorkdir(rawWorkdir, allowedRoots = []) {
   const resolved = path.resolve(String(rawWorkdir));

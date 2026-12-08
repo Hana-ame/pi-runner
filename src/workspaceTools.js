@@ -11,6 +11,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { buildHostCliChildEnv } from './sandbox.js';
 import { safeKillChild } from './platform.js';
+import { resolveCanonicalRoot, resolveSafeWorkspacePath } from './toolPathUtils.js';
+
+export { resolveSafeWorkspacePath };
 
 const MAX_PREVIEW_BYTES = 512 * 1024;
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;
@@ -19,71 +22,6 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'dist-ser
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-/**
- * Walk up from `absPath` until an existing ancestor is found, canonicalize it
- * with fs.realpathSync, then re-append the non-existing tail segments.
- * @param {string} absPath Already-lexically-normalized absolute path.
- * @returns {string|null} Canonical absolute path, or null if unresolvable.
- */
-function realpathOfNearestExisting(absPath) {
-  const tail = [];
-  let current = absPath;
-  for (let depth = 0; depth < 256; depth += 1) {
-    try {
-      const real = fs.realpathSync(current);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return null;
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-  return null;
-}
-
-function resolveCanonicalRoot(workspaceRoot) {
-  const root = path.resolve(workspaceRoot);
-  return realpathOfNearestExisting(root) || root;
-}
-
-/**
- * Resolve a workspace-relative path, rejecting anything that escapes the
- * workspace root — including via symbolic links.
- *
- * @param {string} workspaceRoot Absolute workspace root.
- * @param {string} [relPath] Workspace-relative path (may be empty).
- * @returns {string|null} Safe canonical absolute path, or null when it escapes.
- */
-export function resolveSafeWorkspacePath(workspaceRoot, relPath = '') {
-  const root = path.resolve(workspaceRoot);
-  const cleaned = String(relPath || '').replace(/^\/+/, '');
-  const resolved = path.resolve(root, cleaned);
-
-  // 1. Lexical guard: rejects `../` traversal before touching the filesystem.
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    return null;
-  }
-
-  // 2. Canonicalize the root.
-  const rootCanonical = realpathOfNearestExisting(root);
-  if (rootCanonical === null) return null;
-
-  // 3. Canonicalize the target.
-  const targetCanonical = realpathOfNearestExisting(resolved);
-  if (targetCanonical === null) return null;
-
-  // 4. Containment check against the canonical root.
-  if (
-    targetCanonical !== rootCanonical &&
-    !targetCanonical.startsWith(rootCanonical + path.sep)
-  ) {
-    return null;
-  }
-
-  return targetCanonical;
 }
 
 export function listWorkspaceFiles(workspaceRoot, relPath = '') {

@@ -83,7 +83,7 @@ const MUTANTS = [
     security: '符号链接逃逸（读+写越界）',
     description:
       '让 resolveSafeWorkspacePath 退回纯词法判断，不再调用 realpath',
-    file: 'src/workspaceTools.js',
+    file: 'src/toolPathUtils.js',
     // 把 target 的 realpath 规范化退化成纯词法值 —— 正是符号链接逃逸的成因。
     find: `  const targetCanonical = realpathOfNearestExisting(resolved);
   if (targetCanonical === null) return null;`,
