@@ -900,7 +900,9 @@ test('DSH BRIDGE: auth gate, argv-safe lifecycle APIs, cookie-stripped reverse p
     await closeAll();
     mockDshServer.closeAllConnections?.();
     await new Promise((r) => mockDshServer.close(() => r()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // closeAll() 之后被 kill 的 dsh 子进程可能还在写 tmpDir（CI 上表现为 ENOTEMPTY），
+    // 用带重试的删除替代裸 rmSync，避免与子进程收尾竞争把整套 CI 打红。
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
   assert.equal(mockChildKilled, true, 'dsh web child process must be killed on closeAll()');
 });
