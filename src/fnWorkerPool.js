@@ -586,14 +586,18 @@ export class FnWorkerPoolManager {
     this.bwrapPath = config.bwrapPath || 'bwrap';
     this.bwrapAvailableOverride =
       typeof config.bwrapAvailable === 'boolean' ? config.bwrapAvailable : null;
+    const rawExecMode = config.fnExecMode ?? process.env.PI_FN_EXEC_MODE;
+    const requestedBwrap = String(rawExecMode ?? '').trim().toLowerCase() === 'bwrap';
     const initBwrapAvail =
       this.bwrapAvailableOverride !== null
         ? this.bwrapAvailableOverride
         : config.spawnImpl
           ? this.platform === 'linux'
-          : null;
+          : requestedBwrap
+            ? isBwrapAvailableOnHost(this.bwrapPath, this.platform)
+            : null;
     const sharedExecOpts = {
-      execMode: resolveFnExecMode(config.fnExecMode ?? process.env.PI_FN_EXEC_MODE, {
+      execMode: resolveFnExecMode(rawExecMode, {
         platform: this.platform,
         bwrapAvailable: initBwrapAvail,
       }),

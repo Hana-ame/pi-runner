@@ -68,6 +68,7 @@ export function loadConfig(env = process.env) {
   const gateCfg = loadPiGateConfig(env);
   const useHostSessions = parseBool(env.PI_USE_HOST_SESSIONS);
   const publicEnabled = parseBool(env.PI_PUBLIC_ENABLED);
+  const allowPublicReadonlyTools = parseBool(env.PI_ALLOW_PUBLIC_READONLY_TOOLS);
   const trustXRealIp = parseBool(env.PI_TRUST_X_REAL_IP);
   const sandboxUnshareNet = parseBool(env.PI_SANDBOX_UNSHARE_NET);
 
@@ -94,6 +95,7 @@ export function loadConfig(env = process.env) {
     piCodingAgentDir,
     useHostSessions,
     publicEnabled,
+    allowPublicReadonlyTools,
     ...gateCfg,
     workspacesDir,
     allowedWorkdirRoots,

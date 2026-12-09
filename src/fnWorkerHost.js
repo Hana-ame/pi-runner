@@ -110,11 +110,17 @@ function invalidateModule(filePath) {
     return;
   }
   moduleCache.delete(filePath);
+  delete require.cache[filePath];
+  try {
+    delete require.cache[path.resolve(filePath)];
+  } catch {
+    // ignore
+  }
   try {
     const resolved = require.resolve(filePath);
     delete require.cache[resolved];
   } catch {
-    // ignore
+    // ignore (file may already be unlinked on DELETE)
   }
 }
 

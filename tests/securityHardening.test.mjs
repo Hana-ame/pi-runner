@@ -1123,3 +1123,29 @@ test('AUDIT-FIX-2026-12: bwrap probe uses real namespace check, /etc is minimall
   assert.ok(fnRouteSrc.includes('pool.invalidate(tmpJsPath)'), 'fn.js must invalidate tmpJsPath after test run');
   assert.ok(workerHostSrc.includes("includes('.tmp-')"), 'fnWorkerHost.js must skip caching .tmp- modules');
 });
+
+test('AUDIT-FIX-2026-12b: PI_FN_EXEC_MODE=bwrap fails closed on startup when bwrap is unavailable, invalidateModule clears unlinked cache, and PI_ALLOW_PUBLIC_READONLY_TOOLS is wired', async () => {
+  const { FnWorkerPoolManager } = await import('../src/fnWorkerPool.js');
+  const { loadConfig } = await import('../src/config.js');
+  const fs = await import('node:fs');
+
+  // P1-4: Fail-closed at construction when bwrapPath is nonexistent (no bwrapAvailable override, no spawnImpl)
+  assert.throws(
+    () => new FnWorkerPoolManager({
+      fnExecMode: 'bwrap',
+      bwrapPath: '/nonexistent/atlas-bwrap-probe-test',
+      platform: 'linux',
+    }),
+    /bwrap/i,
+    'FnWorkerPoolManager must fail closed on startup when PI_FN_EXEC_MODE=bwrap and bwrap probe fails'
+  );
+
+  // P2-2: fnWorkerHost.invalidateModule deletes require.cache[filePath] & path.resolve(filePath) directly
+  const hostSrc = fs.readFileSync(new URL('../src/fnWorkerHost.js', import.meta.url), 'utf8');
+  assert.ok(hostSrc.includes('delete require.cache[filePath];'), 'invalidateModule must delete require.cache[filePath]');
+  assert.ok(hostSrc.includes('delete require.cache[path.resolve(filePath)];'), 'invalidateModule must delete require.cache[path.resolve(filePath)]');
+
+  // P2-3: PI_ALLOW_PUBLIC_READONLY_TOOLS defaults to false and parses true
+  assert.equal(loadConfig({}).allowPublicReadonlyTools, false);
+  assert.equal(loadConfig({ PI_ALLOW_PUBLIC_READONLY_TOOLS: 'true' }).allowPublicReadonlyTools, true);
+});
