@@ -90,12 +90,13 @@ export function isBwrapAvailable(bwrapPath = 'bwrap') {
   if (cachedBwrapByPath.has(key)) return cachedBwrapByPath.get(key);
   let available = false;
   try {
-    const res = spawnSync(key, ['--version'], {
+    const trueBin = fs.existsSync('/bin/true') ? '/bin/true' : '/usr/bin/true';
+    const res = spawnSync(key, ['--unshare-pid', '--ro-bind', '/', '/', '--', trueBin], {
       stdio: 'ignore',
       timeout: 2000,
       env: buildHostCliChildEnv(process.env, os.tmpdir()),
     });
-    available = res.status === 0;
+    available = !res.error && res.status === 0;
   } catch {
     available = false;
   }
@@ -444,10 +445,11 @@ export function buildPiSpawnSpec({
   const piArgs = ['--mode', 'rpc'];
   if (mode === 'public') {
     piArgs.push('--no-session');
-    // P0-1: When guest runs without bwrap (auto->direct or direct), force toolProfile='none'
-    // so guests can NEVER use read/grep/find/ls to read host files.
+    // Security hardening: public guest agents default to toolProfile='none' even under bwrap
+    // so prompt-injected guests cannot use read/grep/find/ls to inspect /proc/self/environ LLM keys.
+    const allowPublicReadonly = Boolean(config.allowPublicReadonlyTools);
     const guestTools = resolveGuestToolsArg(
-      effectiveIsolated === 'bwrap' ? toolProfile : 'none',
+      effectiveIsolated === 'bwrap' && allowPublicReadonly ? toolProfile : 'none',
       { isolated: effectiveIsolated }
     );
     piArgs.push('--tools', guestTools);
@@ -496,7 +498,7 @@ export function buildPiSpawnSpec({
       '--dev', '/dev',
       '--tmpfs', '/tmp',
     ];
-    for (const roDir of ['/usr', '/bin', '/lib', '/lib64', '/etc']) {
+    for (const roDir of ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/hosts', '/etc/ssl']) {
       if (fs.existsSync(roDir)) {
         bwrapArgs.push('--ro-bind', roDir, roDir);
       }

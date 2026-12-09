@@ -13,6 +13,7 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import util from 'node:util';
 
@@ -89,7 +90,17 @@ function loadFunctionModule(filePath) {
   }
 
   const mod = require(filePath);
-  moduleCache.set(filePath, { mtimeMs: st.mtimeMs, mod });
+  const isTempModule = path.basename(filePath).includes('.tmp-');
+  if (isTempModule) {
+    try {
+      const resolved = require.resolve(filePath);
+      delete require.cache[resolved];
+    } catch {
+      // ignore
+    }
+  } else {
+    moduleCache.set(filePath, { mtimeMs: st.mtimeMs, mod });
+  }
   return mod;
 }
 

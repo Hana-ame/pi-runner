@@ -41,6 +41,7 @@ import { createPiGate } from './gate/index.js';
 import { createDshPluginBridge } from './dshPluginBridge.js';
 import { createRunRouteHandler } from './runRoutes.js';
 import { createSessionRegistry } from './sessionRegistry.js';
+import { createUiPageRouteHandler } from './uiPageRoutes.js';
 import {
   listPersistedSessions,
   loadSessionConfig,
@@ -923,6 +924,19 @@ export function createPiRunnerServer(config, deps = {}) {
     res.on('close', cleanup);
   }
 
+  const handleUiPageRoutes = createUiPageRouteHandler({
+    config,
+    sanitizeIdentifier,
+    sendJson,
+    buildUiCsp,
+    generateCspNonce,
+    applyCspNonce,
+    renderOverviewHtml,
+    renderAdminDashboardHtml,
+    renderTerminalHtml,
+    renderStandaloneEditorHtml,
+    renderSingleSessionHtml,
+  });
   const handleRunRoutes = createRunRouteHandler({
     config,
     publicRuns,
@@ -1068,136 +1082,7 @@ export function createPiRunnerServer(config, deps = {}) {
       );
     }
 
-    // ── Static Assets for Split Overview Console (`/pi/overview/assets/*`) ──
-    const OVERVIEW_ASSET_MIME = {
-      'overview.css': 'text/css; charset=utf-8',
-      'overview-demo.js': 'application/javascript; charset=utf-8',
-      'overview-render.js': 'application/javascript; charset=utf-8',
-      'overview-app.js': 'application/javascript; charset=utf-8',
-    };
-    if (method === 'GET' && pathname.startsWith('/pi/overview/assets/')) {
-      const assetName = pathname.slice('/pi/overview/assets/'.length);
-      const mime = Object.prototype.hasOwnProperty.call(OVERVIEW_ASSET_MIME, assetName)
-        ? OVERVIEW_ASSET_MIME[assetName]
-        : null;
-      if (!mime) {
-        return sendJson(res, 404, { ok: false, error: 'Unknown overview asset' }, config.corsOrigin);
-      }
-      const assetPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../public', assetName);
-      const body = fs.readFileSync(assetPath);
-      res.writeHead(200, {
-        'Content-Type': mime,
-        'Cache-Control': 'public, max-age=300',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(body);
-      return;
-    }
-
-    // ── Session Overview & Multi-Lane Timeline Console (`/pi/overview`) ──
-    if (method === 'GET' && (pathname === '/pi/overview' || pathname === '/pi/overview/' || pathname === '/pi/timeline' || pathname === '/pi/timeline/' || pathname === '/pi/traces')) {
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderOverviewHtml({ standalonePreview: false }), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
-      });
-      res.end(html);
-      return;
-    }
-
-    // ── Room-Scoped Session Overview & Timeline Console (`/room/:room`, `/pi/room/:room`) ──
-    const roomViewMatch = pathname.match(/^\/(?:pi\/)?room\/(.+?)\/?$/);
-    if (method === 'GET' && roomViewMatch) {
-      const room = sanitizeIdentifier(roomViewMatch[1], true);
-      if (!room) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid room' }, config.corsOrigin);
-      }
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderOverviewHtml({ standalonePreview: false, room }), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
-      });
-      res.end(html);
-      return;
-    }
-
-    // ── Standalone Agent Gateway Management Console (`/pi/admin-ui`) ───
-    if (method === 'GET' && (pathname === '/pi/admin-ui' || pathname === '/pi/admin-ui/' || pathname === '/pi/backends')) {
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderAdminDashboardHtml(), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
-      });
-      res.end(html);
-      return;
-    }
-
-    // ── Standalone Web Terminal Passthrough Page (`/pi/terminal/:room/:nodeId`) ──
-    const termMatch = pathname.match(/^\/pi\/terminal\/(.+)\/([^/]+)\/?$/);
-    if (method === 'GET' && termMatch) {
-      const room = sanitizeIdentifier(termMatch[1], true);
-      const nodeId = sanitizeIdentifier(termMatch[2], false);
-      if (!room || !nodeId) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
-      }
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderTerminalHtml({ room, nodeId }), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
-      });
-      res.end(html);
-      return;
-    }
-
-    // ── Standalone Browser File Editor & Git Diff Site (separate path/site) ──
-    const editorMatch = pathname.match(/^\/pi\/editor\/(.+)\/([^/]+)\/?$/);
-    if (method === 'GET' && editorMatch) {
-      const room = sanitizeIdentifier(editorMatch[1], true);
-      const nodeId = sanitizeIdentifier(editorMatch[2], false);
-      if (!room || !nodeId) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
-      }
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderStandaloneEditorHtml({ room, nodeId, monacoBaseUrl: config.monacoBaseUrl, vscodeRemoteHost: config.vscodeRemoteHost }), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { monacoBaseUrl: config.monacoBaseUrl, nonce }),
-      });
-      res.end(html);
-      return;
-    }
-
-    // ── Single-Session Harness HTML UI (zero embedded secrets) ──────────
-    const uiMatch = pathname.match(/^\/pi\/(?:ui|session)\/(.+)\/([^/]+)\/?$/);
-    if (method === 'GET' && uiMatch) {
-      const room = sanitizeIdentifier(uiMatch[1], true);
-      const nodeId = sanitizeIdentifier(uiMatch[2], false);
-      if (!room || !nodeId) {
-        return sendJson(res, 400, { ok: false, error: 'Invalid room or nodeId' }, config.corsOrigin);
-      }
-      const nonce = generateCspNonce();
-      const html = applyCspNonce(renderSingleSessionHtml({ room, nodeId }), nonce);
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': buildUiCsp(config.frameAncestors, { nonce }),
-      });
-      res.end(html);
+    if (handleUiPageRoutes(req, res, pathname, method)) {
       return;
     }
 

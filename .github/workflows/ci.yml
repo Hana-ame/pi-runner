@@ -75,6 +75,10 @@ jobs:
       # npm test 已覆盖该文件，单独起一步是为了在 Actions 时间线上留一条可见记录：
       # /fn/manage/exec-mode 的 P0、exec 与 admin 计数器隔离、session.html 严格 CSP、
       # bwrap 按路径缓存，这四条回退时能直接定位到是哪个修复被改回去。
+      # 拆分后的子路由器与协议适配层独立门禁（uiPageRoutes / sessionRegistry / streamJsonAdapters）
+      - name: Modular route & adapter locks (uiPageRoutes, sessionRegistry, streamJsonAdapters)
+        run: node --test tests/uiPageRoutes.test.mjs tests/sessionRegistry.test.mjs tests/streamJsonAdapters.test.mjs
+
       - name: Audit lock tests (P0 exec-mode, guard isolation, CSP, bwrap cache)
         run: node --test tests/auditFixes.test.mjs
 

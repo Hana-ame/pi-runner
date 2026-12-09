@@ -1102,3 +1102,24 @@ test('v150-f11-workspace-exec-noauth-guard: POST /workspace/exec is blocked unde
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('AUDIT-FIX-2026-12: bwrap probe uses real namespace check, /etc is minimally bound, public defaults to zero tools, and fn tmp modules never leak cache', () => {
+  const sandboxSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'sandbox.js'), 'utf8');
+  const poolSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'fnWorkerPool.js'), 'utf8');
+  const fnRouteSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'routes', 'fn.js'), 'utf8');
+  const workerHostSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'fnWorkerHost.js'), 'utf8');
+
+  // #2: narrow /etc binds (never whole /etc) & public guest defaults to toolProfile='none'
+  assert.ok(!sandboxSrc.includes("'/etc']"), 'sandbox.js must not bind entire /etc directory');
+  assert.ok(sandboxSrc.includes("'/etc/resolv.conf'"), 'sandbox.js must bind /etc/resolv.conf');
+  assert.ok(sandboxSrc.includes("'/etc/ssl'"), 'sandbox.js must bind /etc/ssl');
+  assert.ok(sandboxSrc.includes('allowPublicReadonlyTools'), 'public guest readonly tools must be opt-in');
+
+  // #3: real namespace probe instead of --version
+  assert.ok(sandboxSrc.includes("'--unshare-pid', '--ro-bind', '/', '/'"), 'sandbox.js must probe real bwrap namespace');
+  assert.ok(poolSrc.includes("'--unshare-pid', '--ro-bind', '/', '/'"), 'fnWorkerPool.js must probe real bwrap namespace');
+
+  // #5: tmpJsPath invalidated in finally & fnWorkerHost skips caching .tmp- modules
+  assert.ok(fnRouteSrc.includes('pool.invalidate(tmpJsPath)'), 'fn.js must invalidate tmpJsPath after test run');
+  assert.ok(workerHostSrc.includes("includes('.tmp-')"), 'fnWorkerHost.js must skip caching .tmp- modules');
+});

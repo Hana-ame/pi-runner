@@ -84,7 +84,8 @@ export const VALID_FN_EXEC_MODES = Object.freeze(['fork', 'bwrap']);
 export function isBwrapAvailableOnHost(bwrapPath = 'bwrap', platform = process.platform) {
   if (platform !== 'linux') return false;
   try {
-    const res = spawnSync(bwrapPath || 'bwrap', ['--version'], { stdio: 'ignore', timeout: 2000 });
+    const trueBin = fs.existsSync('/bin/true') ? '/bin/true' : '/usr/bin/true';
+    const res = spawnSync(bwrapPath || 'bwrap', ['--unshare-pid', '--ro-bind', '/', '/', '--', trueBin], { stdio: 'ignore', timeout: 2000 });
     return !res.error && res.status === 0;
   } catch {
     return false;

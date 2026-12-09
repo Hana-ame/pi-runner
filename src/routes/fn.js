@@ -650,7 +650,12 @@ export function createFnEngine(config, deps = {}) {
           await fsp.writeFile(tmpJsPath, runnableJs, 'utf8');
           if (isTs) await fsp.writeFile(tmpTsPath, rawCode, 'utf8');
 
-          const testRes = await pool.run(tmpJsPath, 'test');
+          let testRes;
+          try {
+            testRes = await pool.run(tmpJsPath, 'test');
+          } finally {
+            pool.invalidate(tmpJsPath);
+          }
           if (!testRes.passed) {
             await fsp.unlink(tmpJsPath).catch(() => {});
             await fsp.unlink(tmpTsPath).catch(() => {});
