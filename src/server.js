@@ -38,6 +38,7 @@ import { renderAdminDashboardHtml } from './adminUi.js';
 import { TerminalPassthroughProcess, getTerminalPtyBackend } from './terminalBridge.js';
 import { createFnEngine } from './routes/fn.js';
 import { createPiGate } from './gate/index.js';
+import { attachRequestIdAndGateAudit } from './gate/requestId.js';
 import { createDshPluginBridge } from './dshPluginBridge.js';
 import { createRunRouteHandler } from './runRoutes.js';
 import { createSessionRegistry } from './sessionRegistry.js';
@@ -1014,6 +1015,7 @@ export function createPiRunnerServer(config, deps = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+    attachRequestIdAndGateAudit(req, res, { service: 'pi-runner', noAuth: config.noAuth });
     // Optional Host header allowlist (rejects empty or malformed Host when PI_ALLOWED_HOSTS is configured; supports IPv6)
     const parsedHost = parseHostHeaderHostname(req.headers.host);
     if (parsedHost === null) {
