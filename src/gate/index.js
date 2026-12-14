@@ -77,6 +77,7 @@ export function createPiGate(config, deps = {}) {
       trustProxyHops: config.trustProxyHops,
       trustedProxies: config.trustedProxies,
       trustXRealIp: config.trustXRealIp,
+      trustCfConnectingIp: config.trustCfConnectingIp,
     });
 
   function enforceKeyGuard(

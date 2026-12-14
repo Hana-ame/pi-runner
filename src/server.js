@@ -702,7 +702,7 @@ export function createPiRunnerServer(config, deps = {}) {
         config.corsOrigin
       );
     }
-    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies, trustXRealIp: config.trustXRealIp });
+    const clientIp = getClientIp(req, { trustProxyHops: config.trustProxyHops, trustedProxies: config.trustedProxies, trustXRealIp: config.trustXRealIp, trustCfConnectingIp: config.trustCfConnectingIp });
     const rate = publicRateCheck(`${clientIp}:${room}:${nodeId}`);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));

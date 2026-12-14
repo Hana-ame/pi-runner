@@ -755,7 +755,7 @@ test('SECURITY: X-Forwarded-For & X-Real-IP spoofing must not bypass the IP lock
   assert.equal(
     getClientIp(
       req({ 'cf-connecting-ip': '203.0.113.9', 'x-forwarded-for': '1.1.1.1, 203.0.113.7', 'x-real-ip': '198.51.100.1' }, '127.0.0.1'),
-      LOCAL
+      { ...LOCAL, trustCfConnectingIp: true }
     ),
     '203.0.113.9',
     'CF-Connecting-IP must win over XFF and X-Real-IP'

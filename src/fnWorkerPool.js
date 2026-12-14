@@ -3,6 +3,10 @@
  * @description Real reusable child-process worker pool for pi-runner's built-in JS/TS function engine.
  *
  * - Maintains warm reusable `child_process.fork()` workers (isolated OS process & `/proc/self/environ`).
+ * - [AUDIT-NOTE / INTENTIONAL DESIGN] Default `fork` execution, cross-function warm worker reuse, and
+ *   injecting `PI_FN_TRIGGER_KEY` into `/fn` workers are intentional full-permission ergonomics for
+ *   trusted single-owner self-hosted deployments (not a multi-tenant untrusted FaaS sandbox). Use
+ *   `PI_FN_EXEC_MODE=bwrap` only when opting into extra OS-level isolation.
  * - Three independent pools: `executePool`, `asyncExecutePool`, and `testPool` so public sync traffic,
  *   long-running async jobs, and admin test runs never starve each other.
  * - FIFO wait queue with bounded queue depth (429 when saturated) and queue wait timeout (504).
@@ -246,6 +250,7 @@ export class SingleWorkerPool {
     const slot = {
       id: `w-${this.name}-${this.totalSpawns}`,
       child,
+      execMode: this.execMode,
       ready: false,
       busy: false,
       alive: true,
@@ -324,6 +329,13 @@ export class SingleWorkerPool {
 
   _returnToIdle(slot) {
     if (!slot.alive || slot.busy || this.closing) return;
+    if (slot.execMode && slot.execMode !== this.execMode) {
+      slot.alive = false;
+      this.workers.delete(slot);
+      try { slot.child.kill('SIGTERM'); } catch { /* ignore */ }
+      this._drainQueue();
+      return;
+    }
     while (this.queue.length > 0) {
       const nextTask = this.queue.shift();
       if (nextTask.queueTimer) {

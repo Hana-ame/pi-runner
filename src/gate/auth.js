@@ -246,6 +246,7 @@ export function getClientIp(req, opts = {}) {
     : 0;
   const trustedProxies = Array.isArray(opts.trustedProxies) ? opts.trustedProxies : [];
   const trustXRealIp = opts.trustXRealIp === true;
+  const trustCfConnectingIp = opts.trustCfConnectingIp === true;
 
   const rawSocketIp = req?.socket?.remoteAddress;
   const socketIp = typeof rawSocketIp === 'string' && rawSocketIp.trim()
@@ -258,8 +259,10 @@ export function getClientIp(req, opts = {}) {
 
     // 唯一权威来源：nginx 用 `$remote_addr` 覆写的单值头（Cloudflare 的标准头名）。
     // 单值头没有 XFF "第几跳" 的歧义，也不需要按 hops 数索引。
-    const fromCfHeader = parseIpLiteral(headers['cf-connecting-ip']);
-    if (fromCfHeader) return fromCfHeader;
+    if (trustCfConnectingIp) {
+      const fromCfHeader = parseIpLiteral(headers['cf-connecting-ip']);
+      if (fromCfHeader) return fromCfHeader;
+    }
 
     // 兼容尚未升级的 nginx：仅在 PI_TRUST_X_REAL_IP=true 时信任 X-Real-IP；
     // 默认仍然按 trustProxyHops 从右往左取 X-Forwarded-For。

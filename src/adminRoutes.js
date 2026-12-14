@@ -89,7 +89,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.12',
+            version: '1.5.13',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(false),
           },
@@ -104,7 +104,7 @@ export function createAdminRouteHandler(deps) {
           200,
           {
             ok: true,
-            version: '1.5.12',
+            version: '1.5.13',
             defaultBackend: backendManager.getDefaultBackend(),
             backends: await getAllBackendStatuses(true),
           },
@@ -120,7 +120,8 @@ export function createAdminRouteHandler(deps) {
           const updated = await backendManager.updateSettings(body);
           return sendJson(res, 200, { ok: true, ...updated }, config.corsOrigin);
         } catch (err) {
-          return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid settings' }, config.corsOrigin);
+          const status = (err && typeof err === 'object' && typeof err.status === 'number') ? err.status : 400;
+          return sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : 'Invalid settings' }, config.corsOrigin);
         }
       }
 

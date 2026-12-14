@@ -454,7 +454,7 @@ test('P1 fixes: X-Real-IP opt-in, compileStopRegex ReDoS rejection, and workspac
   assert.equal(getClientIp(req, { trustProxyHops: 1 }), '127.0.0.1');
   // CF-Connecting-IP 优先于两者
   assert.equal(
-    getClientIp({ ...req, headers: { ...req.headers, 'cf-connecting-ip': '198.51.100.99' } }, trustedLocal),
+    getClientIp({ ...req, headers: { ...req.headers, 'cf-connecting-ip': '198.51.100.99' } }, { ...trustedLocal, trustCfConnectingIp: true }),
     '198.51.100.99'
   );
 

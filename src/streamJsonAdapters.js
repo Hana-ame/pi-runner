@@ -179,7 +179,7 @@ export const CLI_DIALECT_ADAPTERS = Object.freeze({
       const args = ['exec', '--json'];
       if (opts.model) args.push('--model', String(opts.model));
       if (opts.dangerouslySkipPermissions) args.push('--dangerously-bypass-approvals-and-sandbox');
-      args.push(String(opts.message));
+      args.push('--', String(opts.message));
       return appendExtraArgs(args, opts.extraArgs);
     },
     buildUserStdinFrame: defaultUserStdinFrame,
@@ -193,7 +193,7 @@ export const CLI_DIALECT_ADAPTERS = Object.freeze({
       const args = ['run', '--format', 'json'];
       if (opts.model) args.push('--model', String(opts.model));
       if (opts.dangerouslySkipPermissions) args.push('--auto');
-      args.push(String(opts.message));
+      args.push('--', String(opts.message));
       return appendExtraArgs(args, opts.extraArgs);
     },
     buildUserStdinFrame: defaultUserStdinFrame,
@@ -204,7 +204,7 @@ export const CLI_DIALECT_ADAPTERS = Object.freeze({
     supportsStreamJson: false,
     stateFile: 'muse-session.json',
     buildOneShotArgs(opts) {
-      return appendExtraArgs(['exec', String(opts.message)], opts.extraArgs);
+      return appendExtraArgs(['exec', '--', String(opts.message)], opts.extraArgs);
     },
     buildUserStdinFrame: defaultUserStdinFrame,
   }),
@@ -214,7 +214,7 @@ export const CLI_DIALECT_ADAPTERS = Object.freeze({
     supportsStreamJson: false,
     stateFile: 'kiro-session.json',
     buildOneShotArgs(opts) {
-      return appendExtraArgs(['chat', '--no-interactive', String(opts.message)], opts.extraArgs);
+      return appendExtraArgs(['chat', '--no-interactive', '--', String(opts.message)], opts.extraArgs);
     },
     buildUserStdinFrame: defaultUserStdinFrame,
   }),
@@ -224,7 +224,7 @@ export const CLI_DIALECT_ADAPTERS = Object.freeze({
     supportsStreamJson: false,
     stateFile: 'dsh-session.json',
     buildOneShotArgs(opts) {
-      return appendExtraArgs(['--profile', 'headless', String(opts.message)], opts.extraArgs);
+      return appendExtraArgs(['--profile', 'headless', '--', String(opts.message)], opts.extraArgs);
     },
     buildUserStdinFrame: defaultUserStdinFrame,
   }),

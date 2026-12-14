@@ -171,6 +171,23 @@ export async function runRemoteRunnerOnce({
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   timer.unref?.();
   try {
+    let parsedBase;
+    try {
+      parsedBase = new URL(base);
+    } catch {
+      return { ok: false, status: 'error', response: '', error: 'Invalid remote runner URL' };
+    }
+    if ((parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') || parsedBase.username || parsedBase.password) {
+      return { ok: false, status: 'error', response: '', error: 'Remote runner URL must be http(s) without embedded credentials' };
+    }
+    const allowlistRaw = String(process.env.PI_REMOTE_RUNNER_ALLOWLIST || '').trim();
+    if (allowlistRaw) {
+      const allowedHosts = allowlistRaw.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+      const targetHost = parsedBase.hostname.toLowerCase();
+      if (!allowedHosts.includes(targetHost) && !allowedHosts.includes(parsedBase.host.toLowerCase())) {
+        return { ok: false, status: 'error', response: '', error: `Remote runner host '${parsedBase.host}' is not in PI_REMOTE_RUNNER_ALLOWLIST` };
+      }
+    }
     const headers = {
       'Content-Type': 'application/json',
       'X-Pi-Runner-Hop': String(hopCount + 1),

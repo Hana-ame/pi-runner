@@ -44,15 +44,15 @@ test('buildOneShotArgs preserves dialect-specific flags across all 12 CLIs', () 
   assert.deepEqual(buildOneShotArgs('zcode', { message: 'hello' }), ['--prompt', 'hello', '--json']);
   assert.deepEqual(
     buildOneShotArgs('codex', { message: 'hello', model: 'o3', dangerouslySkipPermissions: true }),
-    ['exec', '--json', '--model', 'o3', '--dangerously-bypass-approvals-and-sandbox', 'hello']
+    ['exec', '--json', '--model', 'o3', '--dangerously-bypass-approvals-and-sandbox', '--', 'hello']
   );
   assert.deepEqual(
     buildOneShotArgs('opencode', { message: 'hello', model: 'm', dangerouslySkipPermissions: true }),
-    ['run', '--format', 'json', '--model', 'm', '--auto', 'hello']
+    ['run', '--format', 'json', '--model', 'm', '--auto', '--', 'hello']
   );
-  assert.deepEqual(buildOneShotArgs('muse', { message: 'hello' }), ['exec', 'hello']);
-  assert.deepEqual(buildOneShotArgs('kiro', { message: 'hello' }), ['chat', '--no-interactive', 'hello']);
-  assert.deepEqual(buildOneShotArgs('dsh', { message: 'hello' }), ['--profile', 'headless', 'hello']);
+  assert.deepEqual(buildOneShotArgs('muse', { message: 'hello' }), ['exec', '--', 'hello']);
+  assert.deepEqual(buildOneShotArgs('kiro', { message: 'hello' }), ['chat', '--no-interactive', '--', 'hello']);
+  assert.deepEqual(buildOneShotArgs('dsh', { message: 'hello' }), ['--profile', 'headless', '--', 'hello']);
   assert.deepEqual(buildOneShotArgs('gemini', { message: 'hello', model: 'g' }), ['-p', 'hello', '--output-format', 'json', '--model', 'g']);
 });
 

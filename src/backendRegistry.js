@@ -441,7 +441,15 @@ export function createBackendManager(config, customProbers = {}) {
         if (!BACKEND_CATALOG[id] || !patch || typeof patch !== 'object') continue;
         const cur = settings.backends[id];
         if (typeof patch.enabled === 'boolean') cur.enabled = patch.enabled;
-        if (typeof patch.binPath === 'string' && patch.binPath.trim()) cur.binPath = patch.binPath.trim();
+        if (typeof patch.binPath === 'string' && patch.binPath.trim() && patch.binPath.trim() !== cur.binPath) {
+          const allowBinEdit = config.allowHttpBinPathEdit === true || /^(1|true|yes)$/i.test(String(process.env.PI_ALLOW_HTTP_BINPATH_EDIT || '').trim());
+          if (!allowBinEdit) {
+            const err = new Error('Modifying binPath via HTTP API is disabled by default (set PI_ALLOW_HTTP_BINPATH_EDIT=true to allow)');
+            err.status = 403;
+            throw err;
+          }
+          cur.binPath = patch.binPath.trim();
+        }
         if (typeof patch.protocol === 'string' && patch.protocol.trim()) {
           const proto = patch.protocol.trim();
           if (!isValidProtocol(id, proto)) {

@@ -80,6 +80,9 @@ export function loadPiGateConfig(env = process.env) {
     fnExecKey: String(env.PI_FN_EXEC_KEY || '').trim(),
     trustProxyHops: parseNonNegativeInt(env.PI_TRUST_PROXY_HOPS, 0, 10),
     trustXRealIp: parseBool(env.PI_TRUST_X_REAL_IP, false),
+    // 后端 binPath 只能由本地配置文件改，HTTP API 默认拒绝；显式放行才允许 PUT 改路径。
+    allowHttpBinPathEdit: parseBool(env.PI_ALLOW_HTTP_BINPATH_EDIT, false),
+    trustCfConnectingIp: parseBool(env.PI_TRUST_CF_CONNECTING_IP, false),
     trustedProxies: String(env.PI_TRUSTED_PROXIES || '')
       .split(',')
       .map((s) => s.trim())

@@ -70,7 +70,9 @@ export function loadConfig(env = process.env) {
   const publicEnabled = parseBool(env.PI_PUBLIC_ENABLED);
   const allowPublicReadonlyTools = parseBool(env.PI_ALLOW_PUBLIC_READONLY_TOOLS);
   const trustXRealIp = parseBool(env.PI_TRUST_X_REAL_IP);
+  const trustCfConnectingIp = parseBool(env.PI_TRUST_CF_CONNECTING_IP);
   const sandboxUnshareNet = parseBool(env.PI_SANDBOX_UNSHARE_NET);
+
 
   const piCodingAgentDir = path.resolve(
     env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent')
@@ -105,6 +107,10 @@ export function loadConfig(env = process.env) {
     atlasMcpArgs,
     elyfnInstallPath: String(env.PI_FN_INSTALL_PI_PATH || '/fn/setup/install-pi?async=1').trim(),
     // Built-in JS/TS function engine (strictly PI_FN_* prefix, zero ELYFN_* fallback)
+    // [AUDIT-NOTE / INTENTIONAL DESIGN]
+    // `pi-runner` targets trusted single-owner self-hosted deployments that intentionally require
+    // full host/container permissions for agents and `/fn` functions. Defaulting `fnExecMode` to `fork`
+    // (with `bwrap` as an optional opt-in knob via `PI_FN_EXEC_MODE=bwrap`) is by design, not an oversight.
     fnBaseDir: path.resolve(env.PI_FN_BASE_DIR || path.join(dataDir, 'functions')),
     fnExecMode: (() => {
       const m = String(env.PI_FN_EXEC_MODE ?? '').trim().toLowerCase();
@@ -261,6 +267,7 @@ export function loadConfig(env = process.env) {
     // the real client IP from X-Forwarded-For (and X-Real-IP ONLY when PI_TRUST_X_REAL_IP=true)
     // ONLY when the direct socket peer is loopback or listed in PI_TRUSTED_PROXIES.
     trustXRealIp,
+    trustCfConnectingIp,
     publicTimeoutMs: parsePositiveInt(env.PI_PUBLIC_TIMEOUT_MS, 180_000, 5_000, 1_800_000),
     maxPublicRuns: parsePositiveInt(env.PI_MAX_PUBLIC_RUNS, 100, 5, 1000),
     maxAdminSessions: parsePositiveInt(env.PI_MAX_ADMIN_SESSIONS, 16, 1, 128),
