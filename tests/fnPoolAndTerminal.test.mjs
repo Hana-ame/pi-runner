@@ -388,8 +388,11 @@ test('terminal-resize route, UI standalonePreview fix, and terminal HTML XSS/hea
   assert.ok(!termHtml.includes('r</script>'));
 
   // Create a lightweight mock interactive node script for terminal passthrough
+  // binPath 默认禁止经 HTTP 改写（AUDIT-PI-1 的 403 门禁），本用例是在验证
+  // 终端链路，所以显式打开同一道闸门的 opt-in 开关。
   const ctx = await startTestServer({
     PI_BIN_PATH: process.execPath,
+    PI_ALLOW_HTTP_BINPATH_EDIT: 'true',
   });
   const mockCli = path.join(ctx.tmpDir, 'mock-term.mjs');
   fs.writeFileSync(
